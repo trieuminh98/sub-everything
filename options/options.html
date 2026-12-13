@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sub Everything: Settings</title>
+    <meta name="description" content="Manage auto-enabled sites, hidden sites, local AI models, and saved subtitle notes." />
+    <link rel="stylesheet" href="../popup/popup.css" />
+    <style>
+      html, body { width: auto; min-height: 100vh; background: var(--color-paper); }
+      .opt-wrap { max-width: 640px; margin: 0 auto; padding: 32px 24px 64px; display: flex; flex-direction: column; gap: 24px; }
+      .opt-head { display: flex; align-items: center; gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--color-rule); }
+      .opt-head h1 { margin: 0; font-size: 1.5rem; font-weight: 600; line-height: 1.25; text-wrap: balance; }
+      .opt-head p { margin: 4px 0 0; font-size: 0.875rem; color: var(--color-muted); }
+      .opt-section { display: flex; flex-direction: column; gap: 12px; }
+      .opt-section h2 { margin: 0; font-size: 1rem; font-weight: 600; color: var(--color-ink); }
+      .opt-list { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--color-rule); }
+      .opt-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 8px 0; border-bottom: 1px solid var(--color-rule); font-size: 0.875rem; }
+      .opt-empty { margin: 0; font-size: 0.875rem; color: var(--color-muted); }
+      .opt-kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8125rem; padding: 4px 8px; border-radius: 6px; background: var(--color-paper-2); border: 1px solid var(--color-rule); }
+    </style>
+  </head>
+  <body>
+    <main class="opt-wrap">
+      <header class="opt-head">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <rect x="4" y="7" width="11" height="3.2" rx="1.6" fill="#f5f1ea" />
+            <rect x="4" y="13.4" width="16" height="3.6" rx="1.8" fill="#f2cf7e" />
+          </svg>
+        </div>
+        <div>
+          <h1>Sub Everything Settings</h1>
+          <p>Manage sites where subtitles auto-start, sites where the icon is hidden, and shortcuts.</p>
+        </div>
+      </header>
+
+      <section class="opt-section">
+        <h2>Auto-enabled sites</h2>
+        <ul class="opt-list" id="auto-list"></ul>
+        <p class="opt-empty" id="auto-empty">No sites set to auto-enable yet.</p>
+      </section>
+
+      <section class="opt-section">
+        <h2>Hidden icon sites</h2>
+        <ul class="opt-list" id="hidden-list"></ul>
+        <p class="opt-empty" id="hidden-empty">No hidden sites.</p>
+      </section>
+
+      <section class="opt-section">
+        <h2>Keyboard shortcuts</h2>
+        <ul class="opt-list">
+          <li class="opt-row"><span>Toggle subtitles on active video</span><span class="opt-kbd">Alt+S</span></li>
+          <li class="opt-row"><span>Jump to previous subtitle line</span><span class="opt-kbd">[</span></li>
+          <li class="opt-row"><span>Jump to next subtitle line</span><span class="opt-kbd">]</span></li>
+          <li class="opt-row"><span>Repeat current subtitle line</span><span class="opt-kbd">R</span></li>
+        </ul>
+      </section>
+
+      <section class="opt-section">
+        <h2>Saved notes</h2>
+        <div class="opt-row">
+          <span id="notes-summary">0 saved lines</span>
+          <div style="display:flex;gap:12px">
+            <button class="link-btn" id="btn-copy-notes" type="button">Copy Markdown</button>
+            <button class="link-btn" id="btn-clear-notes" type="button">Clear all</button>
+          </div>
+        </div>
+      </section>
+    </main>
+    <script src="options.js"></script>
+  </body>
+</html>

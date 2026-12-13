@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sub Everything</title>
+    <meta
+      name="description"
+      content="Free local bilingual subtitles for YouTube, Udemy, Coursera, and HTML5 video."
+    />
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup-shell">
+      <header class="popup-top">
+        <div class="brand-lockup">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <rect x="4" y="7" width="11" height="3.2" rx="1.6" fill="#f5f1ea" />
+              <rect x="4" y="13.4" width="16" height="3.6" rx="1.8" fill="#f2cf7e" />
+            </svg>
+          </div>
+          <div>
+            <h1 class="brand-title" data-i18n="extName">Sub Everything</h1>
+            <div class="brand-site" id="brand-site">Checking active tab…</div>
+          </div>
+        </div>
+        <span class="state-tag is-off" id="popup-status">○ Off</span>
+      </header>
+
+      <button class="btn-primary" id="btn-toggle" type="button" aria-pressed="false" disabled>
+        <span id="btn-toggle-text" data-i18n="btnNoVideo">Open a page with video</span>
+        <span class="kbd-hint" id="btn-toggle-kbd">Alt+S</span>
+      </button>
+
+      <label class="auto-domain-row" id="auto-domain-row">
+        <span><span data-i18n="autoDomainLabel">Always enable on</span> <strong id="domain-name">this site</strong></span>
+        <input type="checkbox" id="chk-auto" />
+      </label>
+
+      <hr class="rule" />
+
+      <div class="control-group">
+        <div class="control-label">
+          <span data-i18n="labelLanguages">Languages</span>
+        </div>
+        <div class="lang-row">
+          <select class="select-input" id="select-source" aria-label="Source language">
+            <option value="auto">Auto-detect</option>
+            <option value="en">English</option>
+            <option value="ja">Japanese</option>
+            <option value="zh">Chinese</option>
+            <option value="ko">Korean</option>
+            <option value="es">Spanish</option>
+            <option value="fr">French</option>
+            <option value="de">German</option>
+            <option value="pt">Portuguese</option>
+            <option value="vi">Vietnamese</option>
+            <option value="hi">Hindi</option>
+          </select>
+          <span class="lang-sep" aria-hidden="true">to</span>
+          <select class="select-input" id="select-target" aria-label="Target language">
+            <option value="vi">Tiếng Việt</option>
+            <option value="en">English</option>
+            <option value="ja">日本語</option>
+            <option value="ko">한국어</option>
+            <option value="zh">中文</option>
+            <option value="es">Español</option>
+            <option value="pt">Português</option>
+            <option value="fr">Français</option>
+            <option value="de">Deutsch</option>
+            <option value="id">Bahasa Indonesia</option>
+            <option value="th">ไทย</option>
+            <option value="hi">हिन्दी</option>
+            <option value="ru">Русский</option>
+            <option value="ar">العربية</option>
+            <option value="tr">Türkçe</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <div class="control-label">
+          <span data-i18n="labelTone">Translation style</span>
+        </div>
+        <div class="groove" role="group" aria-label="Translation style">
+          <button class="groove-btn" type="button" data-tone="natural" aria-pressed="true" data-i18n="toneNatural">Natural</button>
+          <button class="groove-btn" type="button" data-tone="terms" aria-pressed="false" data-i18n="toneTerms">Keep Terms</button>
+        </div>
+      </div>
+
+      <div class="split-controls">
+        <div class="control-group">
+          <div class="control-label"><span data-i18n="labelDisplay">Display</span></div>
+          <div class="groove" role="group" aria-label="Display mode">
+            <button class="groove-btn" type="button" data-display="dual" aria-pressed="true" data-i18n="displayDual">Bilingual</button>
+            <button class="groove-btn" type="button" data-display="target" aria-pressed="false" data-i18n="displayTarget">Target only</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="control-label"><span data-i18n="labelSize">Size</span></div>
+          <div class="groove" role="group" aria-label="Subtitle size">
+            <button class="groove-btn" type="button" data-size="sm" aria-pressed="false">S</button>
+            <button class="groove-btn" type="button" data-size="md" aria-pressed="true">M</button>
+            <button class="groove-btn" type="button" data-size="lg" aria-pressed="false">L</button>
+          </div>
+        </div>
+      </div>
+
+      <section class="engine-band" aria-label="AI Engine">
+        <div class="control-label">
+          <label for="engine-select" data-i18n="labelEngine">AI Engine</label>
+          <span id="engine-rec">Active: Translator</span>
+        </div>
+        <select class="select-input" id="engine-select" aria-label="AI Engine">
+          <option value="translator">Google Translator (Default · 0 MB)</option>
+          <option value="nano">Gemini Nano (Smart · Recommended)</option>
+          <option value="qwen">Qwen WebGPU (Optional · ~520 MB)</option>
+        </select>
+        <p class="engine-desc" id="engine-desc">
+          Runs 100% locally in your browser with zero API keys.
+        </p>
+        <div class="engine-actions" id="engine-actions" style="display: none">
+          <button class="btn-secondary" id="engine-action" type="button">Download Qwen (~520 MB)</button>
+          <button class="link-btn" id="engine-cancel" type="button">Keep current</button>
+        </div>
+        <div class="progress-track" id="engine-progress">
+          <div class="progress-fill" id="engine-progress-fill"></div>
+        </div>
+      </section>
+
+      <div class="notes-row" id="notes-row" style="display: none">
+        <span id="saved-count">0 saved lines</span>
+        <button class="link-btn" id="btn-export" type="button" data-i18n="notesExport">Copy notes</button>
+      </div>
+
+      <footer class="popup-footer">
+        <button class="footer-btn" id="btn-settings" type="button" data-i18n="footerSettings">Settings</button>
+        <nav class="footer-links" aria-label="Footer actions">
+          <button class="footer-btn" id="btn-unhide" type="button" style="display: none" data-i18n="footerReset">Show icon</button>
+        </nav>
+      </footer>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

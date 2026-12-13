@@ -1,0 +1,21 @@
+{
+  "name": "sub-everything",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Free 100% local bilingual subtitles for YouTube, Udemy, Coursera, and HTML5 video (Translator, Gemini Nano, Qwen WebGPU, Whisper).",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node tests/regression.mjs",
+    "test:regression": "npm run build && node tests/regression.mjs",
+    "test:live": "npm run build && node tests/live-smoke.mjs",
+    "test:headed": "npm run build && node tests/regression.mjs --headed",
+    "pack:zip": "npm run test:regression && rm -f sub-everything-v1.0.0.zip && (cd dist && zip -qr ../sub-everything-v1.0.0.zip .)"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^3.5.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
