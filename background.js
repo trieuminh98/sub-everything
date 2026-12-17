@@ -2,6 +2,23 @@
 // Coordinates Alt+S shortcut, default settings, Offscreen AI runtime (Qwen + Whisper), and tabCapture stream IDs.
 
 const OFFSCREEN_URL = "offscreen/offscreen.html";
+const FEEDBACK_FORM_URL = "https://docs.google.com/forms/d/11zUbkd9YrkcwxirejmaSBcM-cHTjfWzHST4ZCbbs-v8/viewform";
+
+function buildUninstallUrl() {
+  const version = chrome.runtime.getManifest?.().version || "1.0.1";
+  const params = new URLSearchParams({
+    usp: "pp_url",
+    "entry.119033380": "I uninstalled Sub Everything",
+    "entry.311753473": `v${version} | uninstall`,
+  });
+  return `${FEEDBACK_FORM_URL}?${params.toString()}`;
+}
+
+function registerUninstallUrl() {
+  try {
+    chrome.runtime.setUninstallURL(buildUninstallUrl(), () => { void chrome.runtime.lastError; });
+  } catch { /* ignore */ }
+}
 
 const DEFAULT_SETTINGS = {
   sourceLang: "auto",
@@ -10,12 +27,18 @@ const DEFAULT_SETTINGS = {
   display: "dual",
   size: "md",
   preferredEngine: "auto", // "auto" | "translator" | "nano" | "qwen"
-  qwenDownloaded: false,
+  hymtDownloaded: false,
   whisperDownloaded: false,
   autoDomains: {},
   hiddenDomains: {},
   overlayBottomPx: 64,
+  studyMode: false,
+  autoPause: false,
+  customGlossary: [],
+  customSelectors: {},
   savedNotes: [],
+  usageCount: 0,
+  feedbackPromptDismissed: false,
 };
 
 let creatingOffscreen = null;
@@ -49,6 +72,7 @@ async function sendToOffscreen(type, payload = {}) {
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
+  registerUninstallUrl();
   const existing = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
   const patch = {};
   for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
@@ -58,6 +82,8 @@ chrome.runtime.onInstalled.addListener(async () => {
     await chrome.storage.local.set(patch);
   }
 });
+
+registerUninstallUrl();
 
 chrome.commands.onCommand.addListener(async (command) => {
   if (command !== "toggle-subtitles") return;
@@ -92,7 +118,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "BG_LOAD_QWEN") {
     sendToOffscreen("OFFSCREEN_LOAD_QWEN")
       .then(async (res) => {
-        if (res?.ok) await chrome.storage.local.set({ qwenDownloaded: true });
+        if (res?.ok) await chrome.storage.local.set({ hymtDownloaded: true });
         sendResponse(res);
       })
       .catch((e) => sendResponse({ ok: false, error: e?.message || String(e) }));

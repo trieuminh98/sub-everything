@@ -18,6 +18,7 @@
       .opt-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 8px 0; border-bottom: 1px solid var(--color-rule); font-size: 0.875rem; }
       .opt-empty { margin: 0; font-size: 0.875rem; color: var(--color-muted); }
       .opt-kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8125rem; padding: 4px 8px; border-radius: 6px; background: var(--color-paper-2); border: 1px solid var(--color-rule); }
+      .opt-textarea { width: 100%; min-height: 84px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--color-rule); background: var(--color-paper-2); color: var(--color-ink); font: inherit; font-size: 0.875rem; resize: vertical; }
     </style>
   </head>
   <body>
@@ -48,20 +49,37 @@
       </section>
 
       <section class="opt-section">
+        <h2>Custom subtitle selectors</h2>
+        <ul class="opt-list" id="selector-list"></ul>
+        <p class="opt-empty" id="selector-empty">No custom selectors picked yet. Use "Pick sub" on any video page.</p>
+      </section>
+
+      <section class="opt-section">
         <h2>Keyboard shortcuts</h2>
         <ul class="opt-list">
           <li class="opt-row"><span>Toggle subtitles on active video</span><span class="opt-kbd">Alt+S</span></li>
-          <li class="opt-row"><span>Jump to previous subtitle line</span><span class="opt-kbd">[</span></li>
-          <li class="opt-row"><span>Jump to next subtitle line</span><span class="opt-kbd">]</span></li>
-          <li class="opt-row"><span>Repeat current subtitle line</span><span class="opt-kbd">R</span></li>
+          <li class="opt-row"><span>Jump to previous subtitle line</span><span class="opt-kbd">[ / A</span></li>
+          <li class="opt-row"><span>Jump to next subtitle line</span><span class="opt-kbd">] / D</span></li>
+          <li class="opt-row"><span>Repeat current subtitle line</span><span class="opt-kbd">R / S</span></li>
         </ul>
       </section>
 
       <section class="opt-section">
-        <h2>Saved notes</h2>
+        <h2>Custom glossary (Keep Terms)</h2>
+        <p class="opt-empty">CamelCase (useState, WebGPU), acronyms (API, LLM), and ~50 common tech terms are preserved automatically in Keep Terms mode. Add extra domain terms or character names here (comma or newline separated), or click any word in Study Mode → Keep term.</p>
+        <textarea class="opt-textarea" id="glossary-input" placeholder="e.g. Tanjiro, Zustand, TanStack Query, EBITDA"></textarea>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+          <span class="opt-empty" id="glossary-status">0 custom terms</span>
+          <button class="btn-secondary" id="btn-save-glossary" type="button" style="flex:0 0 auto;width:auto;padding:0 16px">Save glossary</button>
+        </div>
+      </section>
+
+      <section class="opt-section">
+        <h2>Saved notes &amp; Anki export</h2>
         <div class="opt-row">
           <span id="notes-summary">0 saved lines</span>
           <div style="display:flex;gap:12px">
+            <button class="link-btn" id="btn-export-anki" type="button">Export Anki CSV</button>
             <button class="link-btn" id="btn-copy-notes" type="button">Copy Markdown</button>
             <button class="link-btn" id="btn-clear-notes" type="button">Clear all</button>
           </div>

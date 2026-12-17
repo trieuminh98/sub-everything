@@ -108,6 +108,11 @@
         </div>
       </div>
 
+      <label class="auto-domain-row" id="study-mode-row">
+        <span><strong data-i18n="studyModeLabel">Study mode</strong> <span style="opacity:0.72" data-i18n="studyModeHint">(blur · lookup · A/S/D)</span></span>
+        <input type="checkbox" id="chk-study" />
+      </label>
+
       <section class="engine-band" aria-label="AI Engine">
         <div class="control-label">
           <label for="engine-select" data-i18n="labelEngine">AI Engine</label>
@@ -116,13 +121,13 @@
         <select class="select-input" id="engine-select" aria-label="AI Engine">
           <option value="translator">Google Translator (Default · 0 MB)</option>
           <option value="nano">Gemini Nano (Smart · Recommended)</option>
-          <option value="qwen">Qwen WebGPU (Optional · ~520 MB)</option>
+          <option value="qwen">Hunyuan-MT 1.8B (Optional · ~1.1 GB)</option>
         </select>
         <p class="engine-desc" id="engine-desc">
           Runs 100% locally in your browser with zero API keys.
         </p>
         <div class="engine-actions" id="engine-actions" style="display: none">
-          <button class="btn-secondary" id="engine-action" type="button">Download Qwen (~520 MB)</button>
+          <button class="btn-secondary" id="engine-action" type="button">Download Hunyuan-MT (~1.1 GB)</button>
           <button class="link-btn" id="engine-cancel" type="button">Keep current</button>
         </div>
         <div class="progress-track" id="engine-progress">
@@ -135,10 +140,23 @@
         <button class="link-btn" id="btn-export" type="button" data-i18n="notesExport">Copy notes</button>
       </div>
 
+      <div class="feedback-prompt" id="feedback-prompt" style="display: none">
+        <span class="feedback-prompt-text" data-i18n="promptTitle">Working well so far?</span>
+        <div class="feedback-prompt-actions">
+          <button class="link-btn" id="btn-prompt-yes" type="button" data-i18n="promptYes">Yes ★</button>
+          <button class="link-btn" id="btn-prompt-no" type="button" data-i18n="promptNo">Report issue</button>
+          <button class="prompt-close" id="btn-prompt-dismiss" type="button" aria-label="Dismiss">×</button>
+        </div>
+      </div>
+
       <footer class="popup-footer">
         <button class="footer-btn" id="btn-settings" type="button" data-i18n="footerSettings">Settings</button>
         <nav class="footer-links" aria-label="Footer actions">
+          <button class="footer-btn" id="btn-pick-sub" type="button" style="display: none" title="Pick subtitle element on this page">Pick sub</button>
+          <button class="footer-btn" id="btn-export-md" type="button" style="display: none" title="Export bilingual transcript as Markdown">.md</button>
+          <button class="footer-btn" id="btn-export-srt" type="button" style="display: none" title="Export bilingual subtitles as SRT">.srt</button>
           <button class="footer-btn" id="btn-unhide" type="button" style="display: none" data-i18n="footerReset">Show icon</button>
+          <button class="footer-btn" id="btn-feedback" type="button" data-i18n="footerFeedback">Feedback</button>
         </nav>
       </footer>
     </main>

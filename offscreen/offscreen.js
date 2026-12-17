@@ -7,8 +7,9 @@ import { env, pipeline } from "@huggingface/transformers";
 env.allowLocalModels = false;
 env.useBrowserCache = true;
 env.backends.onnx.wasm.wasmPaths = chrome.runtime.getURL("wasm/");
+env.backends.onnx.logLevel = "error";
 
-const QWEN_MODEL = "onnx-community/Qwen2.5-0.5B-Instruct";
+const HYMT_MODEL = "onnx-community/HY-MT1.5-1.8B-ONNX";
 const WHISPER_MODEL = "onnx-community/whisper-tiny";
 
 let qwenPipe = null;
@@ -44,77 +45,77 @@ async function ensureQwen() {
 
   qwenLoading = (async () => {
     const gpu = await hasWebGPU();
-    emitProgress("qwen", 2, gpu ? "Loading Qwen (WebGPU)…" : "Loading Qwen (WASM)…");
+    const stored = await chrome.storage?.local?.get(["hymtDownloaded"]).catch(() => ({})) || {};
+    const verb = stored.hymtDownloaded ? "Loading Hunyuan-MT…" : "Downloading Hunyuan-MT…";
+    emitProgress("qwen", 2, gpu ? "Loading Hunyuan-MT (WebGPU)…" : "Loading Hunyuan-MT (WASM)…");
     const fileTotals = new Map();
-    const pipe = await pipeline("text-generation", QWEN_MODEL, {
+    const pipe = await pipeline("text-generation", HYMT_MODEL, {
       device: gpu ? "webgpu" : "wasm",
-      dtype: gpu ? "q4f16" : "q4",
+      dtype: "q4",
+      session_options: { logSeverityLevel: 3 },
       progress_callback: (info) => {
         if (info?.file && info?.total) {
           fileTotals.set(info.file, { loaded: info.loaded || 0, total: info.total });
           let loaded = 0, total = 0;
           for (const v of fileTotals.values()) { loaded += v.loaded; total += v.total; }
-          if (total > 0) emitProgress("qwen", (loaded / total) * 100, "Downloading Qwen…");
+          if (total > 0) emitProgress("qwen", (loaded / total) * 100, verb);
         }
       },
     });
     qwenPipe = pipe;
-    emitProgress("qwen", 100, "Qwen ready");
+    emitProgress("qwen", 100, "Hunyuan-MT 1.8B ready");
     return pipe;
   })().finally(() => { qwenLoading = null; });
 
   return qwenLoading;
 }
 
-async function translateWithQwen({ batch, prevContext = [], sourceLang = "en", targetLang = "vi", tone = "natural", meta = {} }) {
+const LANG_NAMES = {
+  vi: "Vietnamese", en: "English", ja: "Japanese", ko: "Korean", zh: "Chinese",
+  es: "Spanish", pt: "Portuguese", fr: "French", de: "German", id: "Indonesian",
+  th: "Thai", hi: "Hindi", ru: "Russian", ar: "Arabic", tr: "Turkish",
+};
+
+function isGarbledOutput(text, srcText) {
+  if (!text) return true;
+  if (/(?:Context\s+Translation|do not translate|Output ONLY|exact format)/i.test(text)) return true;
+  // Detect 3+ repeated n-grams (e.g. "- [music] - [music] - [music]")
+  if (/(.{4,24}?)\1{2,}/i.test(text)) return true;
+  if (srcText && text.length > Math.max(90, srcText.length * 3.2 + 30)) return true;
+  return false;
+}
+
+async function translateWithQwen({ batch, targetLang = "vi" }) {
   const pipe = await ensureQwen();
-  const styleRule = tone === "terms"
-    ? "Keep technical or well-known English terms intact when natural."
-    : "Translate into smooth, natural conversational language.";
+  const tName = LANG_NAMES[(targetLang || "vi").split("-")[0].toLowerCase()] || targetLang;
+  const entries = [];
 
-  const ctx = prevContext.length
-    ? `Context (do not translate):\n${prevContext.map((c) => `- ${c.text}`).join("\n")}\n\n`
-    : "";
-
-  const messages = [
-    {
-      role: "system",
-      content: [
-        `You translate video subtitles from ${sourceLang} to language "${targetLang}".`,
-        meta?.title ? `Video: "${meta.title}".` : "",
-        styleRule,
-        "Output ONLY matching lines in exact format: [id] translation (no notes).",
-      ].filter(Boolean).join(" "),
-    },
-    {
-      role: "user",
-      content: `${ctx}${batch.map((c) => `[${c.id}] ${c.text}`).join("\n")}`,
-    },
-  ];
-
-  const out = await pipe(messages, {
-    max_new_tokens: Math.min(256, Math.max(64, batch.length * 42)),
-    do_sample: false,
-    return_full_text: false,
-  });
-
-  const generated = out?.[0]?.generated_text;
-  const rawText = Array.isArray(generated)
-    ? String(generated[generated.length - 1]?.content || "")
-    : String(generated || "");
-
-  const map = new Map();
-  const lines = rawText.split("\n").map((l) => l.trim()).filter(Boolean);
-  for (const line of lines) {
-    const m = /^(?:\[(\d+)\]|(\d+)[.):-])\s*(.+)$/.exec(line);
-    if (m) map.set(Number(m[1] ?? m[2]), m[3].trim());
+  // Official HY-MT1.5-1.8B prompt format: translate each segment cleanly with zero prompt-echo
+  for (const item of batch) {
+    const cleanSrc = String(item.text || "").replace(/\[(?:music|applause|laughter)\]/gi, "").trim();
+    if (!cleanSrc) continue;
+    const messages = [
+      {
+        role: "user",
+        content: `Translate the following segment into ${tName}, without additional explanation.\n\n${cleanSrc}`,
+      },
+    ];
+    const maxTokens = Math.min(160, Math.max(32, Math.ceil(cleanSrc.length * 1.15)));
+    const out = await pipe(messages, {
+      max_new_tokens: maxTokens,
+      do_sample: false,
+      repetition_penalty: 1.12,
+      return_full_text: false,
+    });
+    const generated = out?.[0]?.generated_text;
+    const rawText = (Array.isArray(generated)
+      ? String(generated[generated.length - 1]?.content || "")
+      : String(generated || "")).replace(/\s+/g, " ").trim();
+    if (!isGarbledOutput(rawText, cleanSrc)) {
+      entries.push([item.id, rawText]);
+    }
   }
-  if (map.size === 0 && lines.length === batch.length) {
-    batch.forEach((c, i) => map.set(c.id, lines[i]));
-  } else if (map.size === 0 && batch.length === 1 && lines.length > 0) {
-    map.set(batch[0].id, lines.join(" "));
-  }
-  return Array.from(map.entries());
+  return entries;
 }
 
 async function ensureWhisper() {
@@ -128,6 +129,7 @@ async function ensureWhisper() {
     const pipe = await pipeline("automatic-speech-recognition", WHISPER_MODEL, {
       device: gpu ? "webgpu" : "wasm",
       dtype: "q8",
+      session_options: { logSeverityLevel: 3 },
       progress_callback: (info) => {
         if (info?.file && info?.total) {
           fileTotals.set(info.file, { loaded: info.loaded || 0, total: info.total });

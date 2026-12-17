@@ -2,6 +2,22 @@
 const SUPPORTED_TARGETS = new Set([
   "vi", "en", "ja", "ko", "zh", "es", "pt", "fr", "de", "id", "th", "hi", "ru", "ar", "tr",
 ]);
+const FEEDBACK_FORM_URL = "https://docs.google.com/forms/d/11zUbkd9YrkcwxirejmaSBcM-cHTjfWzHST4ZCbbs-v8/viewform";
+const CWS_REVIEW_URL = "https://chromewebstore.google.com/detail/sub-everything/kanofnleoggalgdpccajgmbjbljicmcn/reviews";
+const FEEDBACK_PROMPT_MIN_USES = 5;
+
+function buildFeedbackUrl(reason = "") {
+  const version = chrome.runtime.getManifest?.().version || "1.0.1";
+  const chromeMatch = navigator.userAgent.match(/Chrome\/([\d.]+)/);
+  const chromeVer = chromeMatch ? chromeMatch[1] : "unknown";
+  const engine = tabProbe.engineName || resolvedCommittedEngine();
+  const debugInfo = `v${version} | Chrome ${chromeVer} | engine=${engine} | lang=${settings.sourceLang}->${settings.targetLang} | video=${tabProbe.hasVideo} | cc=${tabProbe.hasCC} | active=${tabProbe.active}`;
+  const params = new URLSearchParams({ usp: "pp_url", "entry.311753473": debugInfo });
+  if (domain) params.set("entry.252572354", domain);
+  const autoReason = reason || (tabProbe.hasVideo && !tabProbe.hasCC ? "Subtitles didn't show on a website" : "");
+  if (autoReason) params.set("entry.119033380", autoReason);
+  return `${FEEDBACK_FORM_URL}?${params.toString()}`;
+}
 
 function msg(key, fallback) {
   try { return chrome.i18n?.getMessage(key) || fallback; } catch { return fallback; }
@@ -57,25 +73,29 @@ let settings = {
   display: "dual",
   size: "md",
   preferredEngine: "auto",
-  qwenDownloaded: false,
+  hymtDownloaded: false,
   whisperDownloaded: false,
+  studyMode: false,
+  autoPause: false,
   autoDomains: {},
   hiddenDomains: {},
   savedNotes: [],
+  usageCount: 0,
+  feedbackPromptDismissed: false,
 };
 let pendingEngine = null; // uncommitted dropdown selection (e.g. qwen before download)
 let downloading = null; // null | "qwen" | "whisper"
 let downloadPct = 0;
 
 function resolvedCommittedEngine() {
-  if (settings.preferredEngine === "qwen" && (offscreenStatus.qwenReady || settings.qwenDownloaded)) return "qwen";
+  if (settings.preferredEngine === "qwen" && (offscreenStatus.qwenReady || settings.hymtDownloaded)) return "qwen";
   if (settings.preferredEngine === "nano" && caps.nano) return "nano";
   if (settings.preferredEngine === "translator") return "translator";
   return caps.nano ? "nano" : "translator";
 }
 
 function engineLabel(id) {
-  return id === "nano" ? "Gemini Nano" : id === "qwen" ? "Qwen WebGPU" : "Translator";
+  return id === "nano" ? "Gemini Nano" : id === "qwen" ? "Hunyuan-MT 1.8B" : "Translator";
 }
 
 async function persistSettings(patch) {
@@ -100,6 +120,10 @@ function render() {
   chkAuto.checked = Boolean(domain && settings.autoDomains?.[domain]);
   chkAuto.disabled = !domain;
   btnUnhide.style.display = domain && settings.hiddenDomains?.[domain] ? "inline" : "none";
+  document.getElementById("btn-pick-sub").style.display = tabProbe.hasVideo ? "inline" : "none";
+  const showTranscriptExport = Boolean(tabProbe.active && tabProbe.hasCC);
+  document.getElementById("btn-export-md").style.display = showTranscriptExport ? "inline" : "none";
+  document.getElementById("btn-export-srt").style.display = showTranscriptExport ? "inline" : "none";
 
   const isWhisperDownloading = downloading === "whisper";
 
@@ -142,6 +166,8 @@ function render() {
   document.querySelectorAll("[data-tone]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.tone === settings.tone)));
   document.querySelectorAll("[data-display]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.display === settings.display)));
   document.querySelectorAll("[data-size]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.size === settings.size)));
+  const chkStudy = document.getElementById("chk-study");
+  if (chkStudy) chkStudy.checked = Boolean(settings.studyMode);
 
   // Engine selector (committed vs pending)
   const select = document.getElementById("engine-select");
@@ -155,39 +181,40 @@ function render() {
 
   const committed = resolvedCommittedEngine();
   const shown = pendingEngine || committed;
-  const qwenReady = offscreenStatus.qwenReady || settings.qwenDownloaded;
+  const qwenReady = offscreenStatus.qwenReady || settings.hymtDownloaded;
 
   const optNano = select.querySelector('option[value="nano"]');
-  optNano.disabled = !caps.nano;
-  optNano.textContent = caps.nano
+  const nextNanoText = caps.nano
     ? "Gemini Nano (Smart · Recommended)"
     : "Gemini Nano (Unavailable on this device)";
+  if (optNano.disabled !== !caps.nano) optNano.disabled = !caps.nano;
+  if (optNano.textContent !== nextNanoText) optNano.textContent = nextNanoText;
 
   const optQwen = select.querySelector('option[value="qwen"]');
-  optQwen.disabled = false;
-  optQwen.textContent = qwenReady
-    ? "Qwen Local (Downloaded · Ready)"
+  const nextQwenText = qwenReady
+    ? "Hunyuan-MT 1.8B (Downloaded · Ready)"
     : caps.webgpu
-      ? "Qwen WebGPU (Optional · ~520 MB)"
-      : "Qwen Local WASM (Optional · ~520 MB)";
+      ? "Hunyuan-MT 1.8B WebGPU (Optional · ~1.1 GB)"
+      : "Hunyuan-MT 1.8B WASM (Optional · ~1.1 GB)";
+  if (optQwen.disabled) optQwen.disabled = false;
+  if (optQwen.textContent !== nextQwenText) optQwen.textContent = nextQwenText;
 
-  select.value = shown;
+  select.disabled = Boolean(downloading);
+  if (select.value !== shown) select.value = shown;
 
-  const showProgress = downloading === "qwen" || downloading === "whisper";
-  progress.classList.toggle("is-visible", showProgress);
-  fill.style.transform = `scaleX(${downloadPct / 100})`;
+  updateProgressUi();
 
   if (shown === "qwen" && !qwenReady) {
     const activeName = engineLabel(committed);
     rec.textContent = `${msg("engineTemp", "Using:")} ${activeName}`;
-    desc.textContent = `Download Qwen once (~520 MB) to run offline in-browser without the 22 GB Chrome disk rule. Video stays on ${activeName} until ready.`;
-    actionBtn.textContent = downloading === "qwen" ? `Downloading Qwen… ${downloadPct}%` : "Download Qwen (~520 MB)";
+    desc.textContent = `Download Hunyuan-MT 1.8B once (~1.1 GB) — dedicated local translation model. Video stays on ${activeName} until ready.`;
+    actionBtn.textContent = downloading === "qwen" ? `Downloading Hunyuan-MT… ${downloadPct}%` : "Download Hunyuan-MT (~1.1 GB)";
     actionBtn.disabled = downloading === "qwen";
     cancelBtn.textContent = `Keep ${activeName}`;
     actions.style.display = "flex";
   } else if (shown === "qwen") {
-    rec.textContent = `${msg("engineRunning", "Active:")} Qwen Local`;
-    desc.textContent = "Cached offline in your browser. Runs locally with zero API keys.";
+    rec.textContent = `${msg("engineRunning", "Active:")} Hunyuan-MT 1.8B`;
+    desc.textContent = "Dedicated 1.8B translation model cached offline in your browser.";
     actions.style.display = "none";
   } else if (shown === "nano") {
     rec.textContent = `${msg("engineRunning", "Active:")} Gemini Nano`;
@@ -204,13 +231,41 @@ function render() {
   const notesRow = document.getElementById("notes-row");
   notesRow.style.display = count > 0 ? "flex" : "none";
   document.getElementById("saved-count").textContent = `${count} saved ${count === 1 ? "line" : "lines"}`;
+
+  // Show lightweight 2-step feedback prompt only after user has real value (>= 5 sessions)
+  const promptEl = document.getElementById("feedback-prompt");
+  if (promptEl) {
+    const showPrompt = Number(settings.usageCount || 0) >= FEEDBACK_PROMPT_MIN_USES && !settings.feedbackPromptDismissed;
+    promptEl.style.display = showPrompt ? "flex" : "none";
+  }
+}
+
+function updateProgressUi() {
+  const progress = document.getElementById("engine-progress");
+  const fill = document.getElementById("engine-progress-fill");
+  const actionBtn = document.getElementById("engine-action");
+  const select = document.getElementById("engine-select");
+  const showProgress = downloading === "qwen" || downloading === "whisper";
+  if (progress) progress.classList.toggle("is-visible", showProgress);
+  if (fill) fill.style.transform = `scaleX(${downloadPct / 100})`;
+  if (select) select.disabled = Boolean(downloading);
+  if (actionBtn && downloading === "qwen") {
+    actionBtn.textContent = `Downloading Hunyuan-MT… ${downloadPct}%`;
+    actionBtn.disabled = true;
+  }
 }
 
 chrome.runtime.onMessage.addListener((m) => {
   if (m?.type === "AI_PROGRESS" && m.engine) {
+    const wasDownloading = downloading;
     downloading = m.pct >= 100 ? null : m.engine;
     downloadPct = m.pct || 0;
-    render();
+    // Update progress bar directly without mutating <select>/<option> while open (prevents macOS native dropdown freeze)
+    if (downloading && wasDownloading === downloading) {
+      updateProgressUi();
+    } else {
+      render();
+    }
   }
 });
 
@@ -278,6 +333,10 @@ document.getElementById("chk-auto").addEventListener("change", async (e) => {
   await persistSettings({ autoDomains });
 });
 
+document.getElementById("chk-study").addEventListener("change", async (e) => {
+  await persistSettings({ studyMode: e.target.checked });
+});
+
 document.getElementById("select-source").addEventListener("change", async (e) => {
   await persistSettings({ sourceLang: e.target.value });
 });
@@ -309,7 +368,7 @@ document.querySelectorAll("[data-size]").forEach((b) =>
 
 document.getElementById("engine-select").addEventListener("change", async (e) => {
   const val = e.target.value;
-  if (val === "qwen" && !(offscreenStatus.qwenReady || settings.qwenDownloaded)) {
+  if (val === "qwen" && !(offscreenStatus.qwenReady || settings.hymtDownloaded)) {
     pendingEngine = "qwen"; // keep uncommitted until download finishes!
     render();
     return;
@@ -327,9 +386,9 @@ document.getElementById("engine-action").addEventListener("click", async () => {
   downloading = null;
   if (res?.ok) {
     offscreenStatus.qwenReady = true;
-    settings.qwenDownloaded = true;
+    settings.hymtDownloaded = true;
     pendingEngine = null;
-    await persistSettings({ preferredEngine: "qwen", qwenDownloaded: true });
+    await persistSettings({ preferredEngine: "qwen", hymtDownloaded: true });
   }
   render();
 });
@@ -362,5 +421,80 @@ document.getElementById("btn-export").addEventListener("click", async () => {
   btn.textContent = "Copied ✓";
   setTimeout(() => { btn.textContent = msg("notesExport", "Copy notes"); }, 1400);
 });
+
+function formatSrtTime(sec) {
+  const msTotal = Math.max(0, Math.round((Number(sec) || 0) * 1000));
+  const h = Math.floor(msTotal / 3600000);
+  const m = Math.floor((msTotal % 3600000) / 60000);
+  const s = Math.floor((msTotal % 60000) / 1000);
+  const ms = msTotal % 1000;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${String(ms).padStart(3, "0")}`;
+}
+
+function downloadFile(filename, content, mime = "text/plain;charset=utf-8") {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function exportActiveTranscript(kind) {
+  if (!activeTab?.id) return;
+  const data = await chrome.tabs.sendMessage(activeTab.id, { type: "SUB_GET_TRANSCRIPT" }).catch(() => null);
+  const cues = Array.isArray(data?.cues) ? data.cues : [];
+  if (!cues.length) return;
+  const slug = String(data.title || domain || "transcript").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48) || "transcript";
+  if (kind === "srt") {
+    const srt = cues
+      .map((c, i) => `${i + 1}\n${formatSrtTime(c.start)} --> ${formatSrtTime(c.end)}\n${c.text}${c.translated ? `\n${c.translated}` : ""}`)
+      .join("\n\n");
+    downloadFile(`${slug}.srt`, `${srt}\n`);
+  } else {
+    const header = `# ${data.title || domain || "Transcript"}\n\n`;
+    const body = cues
+      .map((c) => {
+        const mm = String(Math.floor(c.start / 60)).padStart(2, "0");
+        const ss = String(Math.floor(c.start % 60)).padStart(2, "0");
+        return `- **[${mm}:${ss}]** ${c.text}${c.translated ? `\n  - ${c.translated}` : ""}`;
+      })
+      .join("\n");
+    downloadFile(`${slug}.md`, `${header}${body}\n`, "text/markdown;charset=utf-8");
+  }
+}
+
+document.getElementById("btn-pick-sub").addEventListener("click", async () => {
+  if (!activeTab?.id) return;
+  await chrome.tabs.sendMessage(activeTab.id, { type: "SUB_START_PICKER" }).catch(() => {});
+  window.close();
+});
+document.getElementById("btn-export-md").addEventListener("click", () => exportActiveTranscript("md"));
+document.getElementById("btn-export-srt").addEventListener("click", () => exportActiveTranscript("srt"));
+
+document.getElementById("btn-feedback").addEventListener("click", () => {
+  chrome.tabs.create({ url: buildFeedbackUrl() });
+});
+
+async function dismissFeedbackPrompt() {
+  settings.feedbackPromptDismissed = true;
+  await chrome.storage.local.set({ feedbackPromptDismissed: true });
+  render();
+}
+
+document.getElementById("btn-prompt-yes").addEventListener("click", async () => {
+  await dismissFeedbackPrompt();
+  chrome.tabs.create({ url: CWS_REVIEW_URL });
+});
+
+document.getElementById("btn-prompt-no").addEventListener("click", async () => {
+  await dismissFeedbackPrompt();
+  chrome.tabs.create({ url: buildFeedbackUrl() });
+});
+
+document.getElementById("btn-prompt-dismiss").addEventListener("click", dismissFeedbackPrompt);
 
 init();

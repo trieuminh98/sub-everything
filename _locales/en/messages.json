@@ -26,5 +26,11 @@
   "engineTemp": { "message": "Using:" },
   "notesExport": { "message": "Copy notes" },
   "footerSettings": { "message": "Settings" },
-  "footerReset": { "message": "Show icon" }
+  "footerFeedback": { "message": "Feedback" },
+  "footerReset": { "message": "Show icon" },
+  "promptTitle": { "message": "Working well so far?" },
+  "promptYes": { "message": "Yes ★" },
+  "promptNo": { "message": "Report issue" },
+  "studyModeLabel": { "message": "Study mode" },
+  "studyModeHint": { "message": "(blur · lookup · A/S/D)" }
 }

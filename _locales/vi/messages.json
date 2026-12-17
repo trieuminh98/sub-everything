@@ -26,5 +26,11 @@
   "engineTemp": { "message": "Chạy tạm:" },
   "notesExport": { "message": "Copy notes" },
   "footerSettings": { "message": "Cài đặt" },
-  "footerReset": { "message": "Hiện lại icon" }
+  "footerFeedback": { "message": "Góp ý / Báo lỗi" },
+  "footerReset": { "message": "Hiện lại icon" },
+  "promptTitle": { "message": "Dùng ổn không bạn?" },
+  "promptYes": { "message": "Ổn ★" },
+  "promptNo": { "message": "Báo lỗi" },
+  "studyModeLabel": { "message": "Chế độ luyện nghe" },
+  "studyModeHint": { "message": "(làm mờ · tra từ · A/S/D)" }
 }
