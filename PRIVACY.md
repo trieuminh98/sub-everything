@@ -1,14 +1,15 @@
 # Privacy Policy — Sub Everything
 
-*Last updated: December 13, 2026*
+*Last updated: December 27, 2026*
 
 **Sub Everything** is designed to run **100% locally on your device**.
 
 ## Data Collection & Transmission
 
 - **We do not collect, store, sell, or transmit any personal data, browsing history, video titles, subtitles, or audio recordings to any external server.**
-- All subtitle translation (**Chrome Built-in Translator**, **Gemini Nano**, and optional **Qwen WebGPU/WASM**) and optional **Whisper speech-to-text** run entirely inside your browser.
-- When you explicitly choose to download an optional open-source model (**Qwen** or **Whisper**), your browser fetches the model weights directly from Hugging Face (`huggingface.co`) and caches them locally in your browser storage. No user data or page content is sent in these requests.
+- All subtitle translation (**Chrome Built-in Translator**, **Gemini Nano**, and optional **Hunyuan-MT 1.8B WebGPU/WASM**) and optional **Whisper speech-to-text** run entirely inside your browser.
+- When you explicitly choose to download an optional open-source model (**Hunyuan-MT 1.8B** or **Whisper**), your browser fetches the model weights directly from Hugging Face (`huggingface.co`) and caches them locally in your browser storage. No user data or page content is sent in these requests.
+- **Optional Feedback & Uninstall Survey:** If you click **Feedback** in the popup or uninstall the extension, Chrome opens an optional Google Form pre-filled only with non-personal extension metadata (extension version, browser version, selected engine/language pair, and current site domain when reporting a broken site). Submitting the form is strictly voluntary.
 
 ## Local Storage
 

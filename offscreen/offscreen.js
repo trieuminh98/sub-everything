@@ -72,7 +72,8 @@ async function ensureQwen() {
 
 const LANG_NAMES = {
   vi: "Vietnamese", en: "English", ja: "Japanese", ko: "Korean", zh: "Chinese",
-  es: "Spanish", pt: "Portuguese", fr: "French", de: "German", id: "Indonesian",
+  es: "Spanish", pt: "Portuguese", fr: "French", de: "German", it: "Italian",
+  nl: "Dutch", pl: "Polish", uk: "Ukrainian", sv: "Swedish", id: "Indonesian",
   th: "Thai", hi: "Hindi", ru: "Russian", ar: "Arabic", tr: "Turkish",
 };
 
@@ -150,6 +151,7 @@ async function ensureWhisper() {
 function stopWhisperCapture() {
   if (!activeCapture) return;
   try { clearInterval(activeCapture.timer); } catch { /* ignore */ }
+  try { activeCapture.processor?.port?.close?.(); } catch { /* ignore */ }
   try { activeCapture.processor?.disconnect(); } catch { /* ignore */ }
   try { activeCapture.audioCtx?.close(); } catch { /* ignore */ }
   try { activeCapture.stream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
@@ -175,6 +177,23 @@ function rmsEnergy(samples) {
   return Math.sqrt(sum / samples.length);
 }
 
+function downsampleTo16k(samples, inputRate) {
+  const targetRate = 16000;
+  if (!inputRate || inputRate <= targetRate) return samples;
+  const ratio = inputRate / targetRate;
+  const outLen = Math.max(1, Math.floor(samples.length / ratio));
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = samples[idx] || 0;
+    const s1 = samples[Math.min(idx + 1, samples.length - 1)] || 0;
+    out[i] = s0 + (s1 - s0) * frac;
+  }
+  return out;
+}
+
 async function startWhisperCapture({ streamId, tabId, sourceLang = "auto" }) {
   stopWhisperCapture();
   const pipe = await ensureWhisper();
@@ -189,12 +208,20 @@ async function startWhisperCapture({ streamId, tabId, sourceLang = "auto" }) {
     video: false,
   });
 
-  // Preserve audible playback for the user while tapping 16kHz mono audio for Whisper
-  const audioCtx = new AudioContext({ sampleRate: 16000 });
+  // Preserve full native playback quality for the user; resample to 16kHz only for Whisper input
+  const audioCtx = new AudioContext();
+  const inputRate = audioCtx.sampleRate || 48000;
+  const maxChunks = Math.max(40, Math.ceil((10 * inputRate) / 4096));
+  const minChunks = Math.max(6, Math.ceil((1.5 * inputRate) / 4096));
   const source = audioCtx.createMediaStreamSource(stream);
   source.connect(audioCtx.destination);
 
-  const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+  await audioCtx.audioWorklet.addModule(chrome.runtime.getURL("offscreen/pcm-worklet.js"));
+  const processor = new AudioWorkletNode(audioCtx, "pcm-capture-processor", {
+    numberOfInputs: 1,
+    numberOfOutputs: 1,
+    channelCount: 1,
+  });
   const silentGain = audioCtx.createGain();
   silentGain.gain.value = 0;
   source.connect(processor);
@@ -212,25 +239,35 @@ async function startWhisperCapture({ streamId, tabId, sourceLang = "auto" }) {
   };
   activeCapture = capture;
 
-  processor.onaudioprocess = (ev) => {
+  processor.port.onmessage = (ev) => {
     if (!activeCapture || activeCapture !== capture) return;
-    const input = ev.inputBuffer.getChannelData(0);
-    capture.pcmChunks.push(new Float32Array(input));
-    // Cap buffer at ~10 seconds to prevent memory buildup
-    if (capture.pcmChunks.length > 40) capture.pcmChunks.shift();
+    if (ev.data instanceof Float32Array) {
+      capture.pcmChunks.push(ev.data);
+      // Cap buffer at ~10 seconds to prevent memory buildup
+      if (capture.pcmChunks.length > maxChunks) capture.pcmChunks.shift();
+    }
   };
 
   capture.timer = setInterval(async () => {
-    if (capture.busy || capture.pcmChunks.length < 6) return;
+    if (capture.busy || capture.pcmChunks.length < minChunks) return;
     const chunks = capture.pcmChunks.splice(0, capture.pcmChunks.length);
-    const pcm = concatFloat32(chunks);
+    const pcm = downsampleTo16k(concatFloat32(chunks), inputRate);
     // Skip near-silence to avoid Whisper hallucinating phantom phrases
     if (rmsEnergy(pcm) < 0.006) return;
 
     capture.busy = true;
     try {
-      const opts = { chunk_length_s: 15, stride_length_s: 2, return_timestamps: false };
-      if (sourceLang && sourceLang !== "auto") opts.language = sourceLang;
+      // Whisper multilingual in Transformers.js does not auto-detect; passing language explicitly avoids per-chunk warn spam
+      const whisperLang = sourceLang && sourceLang !== "auto"
+        ? String(sourceLang).split("-")[0].toLowerCase()
+        : "en";
+      const opts = {
+        chunk_length_s: 15,
+        stride_length_s: 2,
+        return_timestamps: false,
+        task: "transcribe",
+        language: whisperLang,
+      };
       const result = await pipe(pcm, opts);
       const text = String(result?.text || "").replace(/\s+/g, " ").trim();
       if (text && !/^\[.*\]$/.test(text) && text.length > 1) {

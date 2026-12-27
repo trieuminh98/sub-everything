@@ -1,13 +1,13 @@
 // Sub Everything — Popup Controller (4 Local Engines: Translator, Gemini Nano, Qwen WebGPU, Whisper)
 const SUPPORTED_TARGETS = new Set([
-  "vi", "en", "ja", "ko", "zh", "es", "pt", "fr", "de", "id", "th", "hi", "ru", "ar", "tr",
+  "vi", "en", "ja", "ko", "zh", "es", "pt", "fr", "de", "it", "nl", "pl", "uk", "sv", "id", "th", "hi", "ru", "ar", "tr",
 ]);
 const FEEDBACK_FORM_URL = "https://docs.google.com/forms/d/11zUbkd9YrkcwxirejmaSBcM-cHTjfWzHST4ZCbbs-v8/viewform";
 const CWS_REVIEW_URL = "https://chromewebstore.google.com/detail/sub-everything/kanofnleoggalgdpccajgmbjbljicmcn/reviews";
 const FEEDBACK_PROMPT_MIN_USES = 5;
 
 function buildFeedbackUrl(reason = "") {
-  const version = chrome.runtime.getManifest?.().version || "1.0.1";
+  const version = chrome.runtime.getManifest?.().version || "1.0.2";
   const chromeMatch = navigator.userAgent.match(/Chrome\/([\d.]+)/);
   const chromeVer = chromeMatch ? chromeMatch[1] : "unknown";
   const engine = tabProbe.engineName || resolvedCommittedEngine();
@@ -32,21 +32,24 @@ function applyI18n() {
 
 function defaultTargetLang() {
   const ui = (chrome.i18n?.getUILanguage?.() || navigator.language || "en").split("-")[0].toLowerCase();
-  if (ui !== "en" && SUPPORTED_TARGETS.has(ui)) return ui;
-  return "vi";
+  return SUPPORTED_TARGETS.has(ui) ? ui : "en";
 }
 
 function getDomain(url) {
   try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return ""; }
 }
 
-async function detectLocalCapabilities() {
+async function detectLocalCapabilities(sourceLang = "auto", targetLang = "en") {
   let translator = false;
   let nano = false;
   const webgpu = Boolean(navigator.gpu);
+  const tLang = (targetLang || "en").split("-")[0].toLowerCase();
+  const sLang = sourceLang && sourceLang !== "auto"
+    ? sourceLang.split("-")[0].toLowerCase()
+    : (tLang === "en" ? "es" : "en");
   try {
-    if (typeof self.Translator !== "undefined") {
-      const a = await self.Translator.availability({ sourceLanguage: "en", targetLanguage: "vi" });
+    if (typeof self.Translator !== "undefined" && sLang !== tLang) {
+      const a = await self.Translator.availability({ sourceLanguage: sLang, targetLanguage: tLang });
       translator = a === "available" || a === "downloadable" || a === "downloading";
     }
   } catch { /* ignore */ }
@@ -63,7 +66,7 @@ async function detectLocalCapabilities() {
 
 let activeTab = null;
 let domain = "";
-let tabProbe = { hasVideo: false, hasCC: false, active: false, whisperActive: false, engineName: "" };
+let tabProbe = { hasVideo: false, hasCC: false, active: false, whisperActive: false, engineName: "", disconnected: false };
 let caps = { translator: true, nano: false, webgpu: false };
 let offscreenStatus = { qwenReady: false, whisperReady: false, whisperCapturingTab: null };
 let settings = {
@@ -127,8 +130,16 @@ function render() {
 
   const isWhisperDownloading = downloading === "whisper";
 
-  if (!tabProbe.hasVideo) {
-    brandSite.textContent = domain ? `${domain} · ${msg("siteNoVideo", "No video on this tab")}` : msg("siteNoVideo", "No video on this tab");
+  if (tabProbe.disconnected) {
+    brandSite.textContent = domain || "this tab";
+    statusEl.textContent = "○ Reload";
+    statusEl.classList.add("is-off");
+    toggleBtn.disabled = false;
+    toggleBtn.setAttribute("aria-pressed", "false");
+    toggleText.textContent = "Reload tab to connect";
+    toggleKbd.textContent = "↻";
+  } else if (!tabProbe.hasVideo) {
+    brandSite.textContent = domain || msg("siteNoVideo", "No video on this tab");
     statusEl.textContent = `○ ${msg("statusNoVideo", "No video")}`;
     statusEl.classList.add("is-off");
     toggleBtn.disabled = true;
@@ -276,7 +287,7 @@ async function init() {
   if (!settings.targetLang) settings.targetLang = defaultTargetLang();
 
   const [c, offSt, tabs] = await Promise.all([
-    detectLocalCapabilities(),
+    detectLocalCapabilities(settings.sourceLang, settings.targetLang),
     chrome.runtime.sendMessage({ type: "BG_OFFSCREEN_STATUS" }).catch(() => null),
     chrome.tabs.query({ active: true, currentWindow: true }),
   ]);
@@ -288,16 +299,22 @@ async function init() {
   if (activeTab?.id && activeTab?.url && /^https?:/i.test(activeTab.url)) {
     try {
       const res = await chrome.tabs.sendMessage(activeTab.id, { type: "SUB_PROBE" });
-      if (res && typeof res === "object") tabProbe = res;
+      if (res && typeof res === "object") tabProbe = { ...res, disconnected: false };
     } catch {
-      tabProbe = { hasVideo: false, hasCC: false, active: false, whisperActive: false, engineName: "" };
+      tabProbe = { hasVideo: false, hasCC: false, active: false, whisperActive: false, engineName: "", disconnected: true };
     }
   }
   render();
 }
 
 document.getElementById("btn-toggle").addEventListener("click", async () => {
-  if (!activeTab?.id || !tabProbe.hasVideo) return;
+  if (!activeTab?.id) return;
+  if (tabProbe.disconnected) {
+    await chrome.tabs.reload(activeTab.id);
+    window.close();
+    return;
+  }
+  if (!tabProbe.hasVideo) return;
 
   // If no CC track & currently off -> start Whisper Local Audio capture (valid MV3 user gesture!)
   if (!tabProbe.hasCC && !tabProbe.active) {
@@ -339,10 +356,14 @@ document.getElementById("chk-study").addEventListener("change", async (e) => {
 
 document.getElementById("select-source").addEventListener("change", async (e) => {
   await persistSettings({ sourceLang: e.target.value });
+  caps = await detectLocalCapabilities(settings.sourceLang, settings.targetLang);
+  render();
 });
 
 document.getElementById("select-target").addEventListener("change", async (e) => {
   await persistSettings({ targetLang: e.target.value });
+  caps = await detectLocalCapabilities(settings.sourceLang, settings.targetLang);
+  render();
 });
 
 document.querySelectorAll("[data-tone]").forEach((b) =>

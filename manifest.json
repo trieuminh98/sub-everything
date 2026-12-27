@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "__MSG_extName__",
   "description": "__MSG_extDescription__",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "default_locale": "en",
   "icons": {
     "16": "icons/icon-16.png",
@@ -37,7 +37,26 @@
   },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
+      "matches": [
+        "https://*.youtube.com/*",
+        "https://*.udemy.com/*",
+        "https://*.coursera.org/*",
+        "https://*.netflix.com/*",
+        "https://*.primevideo.com/*",
+        "https://*.amazon.com/*",
+        "https://*.amazon.co.uk/*",
+        "https://*.amazon.de/*",
+        "https://*.amazon.co.jp/*",
+        "https://*.vimeo.com/*",
+        "https://*.ted.com/*",
+        "https://*.edx.org/*",
+        "https://*.frontendmasters.com/*",
+        "https://*.skillshare.com/*",
+        "https://*.linkedin.com/*",
+        "https://*.pluralsight.com/*",
+        "https://*.bilibili.com/*",
+        "https://*.bilibili.tv/*"
+      ],
       "js": ["content/sub-intercept.js"],
       "run_at": "document_start",
       "world": "MAIN",

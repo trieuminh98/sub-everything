@@ -41,10 +41,20 @@
       captionSelector: ".vp-captions span",
       hideNativeCss: ".vp-captions { opacity: 0 !important; pointer-events: none !important; }",
     },
+    ted: {
+      match: /(^|\.)ted\.com$/,
+      captionSelector: ".vjs-text-track-cue, [data-testid='caption'], [class*='caption']",
+      hideNativeCss: ".vjs-text-track-display { opacity: 0 !important; pointer-events: none !important; }",
+    },
+    bilibili: {
+      match: /(^|\.)(bilibili\.com|bilibili\.tv)$/,
+      captionSelector: ".bpx-player-subtitle-panel-text, .bilibili-player-video-subtitle span, .subtitle-item-text",
+      hideNativeCss: ".bpx-player-subtitle-wrap, .bilibili-player-video-subtitle { opacity: 0 !important; pointer-events: none !important; }",
+    },
     videojs: {
-      match: /(^|\.)(edx\.org|frontendmasters\.com|skillshare\.com|linkedin\.com|pluralsight\.com|bilibili\.com)$/,
-      captionSelector: ".vjs-text-track-cue, .bpx-player-subtitle-panel-text, [class*='caption'], [class*='subtitle']",
-      hideNativeCss: ".vjs-text-track-display, .bpx-player-subtitle-wrap { opacity: 0 !important; pointer-events: none !important; }",
+      match: /(^|\.)(edx\.org|frontendmasters\.com|skillshare\.com|linkedin\.com|pluralsight\.com)$/,
+      captionSelector: ".vjs-text-track-cue, [class*='caption'], [class*='subtitle']",
+      hideNativeCss: ".vjs-text-track-display { opacity: 0 !important; pointer-events: none !important; }",
     },
   };
 
@@ -68,7 +78,17 @@
     hymtDownloaded: false,
     autoDomains: {},
     hiddenDomains: {},
+    hudCollapsed: false,
+    hudTopPx: 14,
+    hudRightPx: 14,
+    hudFree: false,
+    hudFreeTopPx: 14,
+    hudFreeRightPx: 14,
     overlayBottomPx: 64,
+    overlayLeftPct: 50,
+    overlayFree: false,
+    overlayFreeLeftPct: 50,
+    overlayFreeBottomPx: 28,
     studyMode: false,
     autoPause: false,
     customGlossary: [],
@@ -80,6 +100,10 @@
   let player = null;
   let shadowHost = null;
   let shadow = null;
+  let freeOverlayHost = null;
+  let freeOverlayShadow = null;
+  let videoObserver = null;
+  let videoInView = true;
   let hideStyle = null;
 
   let active = false;
@@ -123,7 +147,14 @@
     }
   }
 
+  const initialRuntimeId = (() => { try { return chrome?.runtime?.id || null; } catch { return null; } })();
+  function isContextAlive() {
+    if (!initialRuntimeId) return true;
+    try { return Boolean(chrome?.runtime?.id); } catch { return false; }
+  }
+
   function safeSendMessage(msg) {
+    if (!isContextAlive()) return Promise.resolve(null);
     try {
       return chrome.runtime?.sendMessage(msg)?.catch?.(() => null) || Promise.resolve(null);
     } catch {
@@ -227,7 +258,9 @@
 
   function getMediaKey(v) {
     if (siteKind === "youtube") return getYouTubeVideoId() || location.href;
-    if (siteKind === "udemy") return location.pathname;
+    if (siteKind === "udemy" || siteKind === "ted" || siteKind === "vimeo" || siteKind === "bilibili") {
+      return location.pathname;
+    }
     const src = v?.currentSrc || v?.src || "";
     // Ephemeral blob: URLs change between VTT fetch and MSE attach; stabilize on page path
     return `${location.pathname}${location.search}|${src.startsWith("blob:") ? "blob" : src}`;
@@ -301,6 +334,16 @@
           const start = (ev.tStartMs || 0) / 1000;
           const dur = Math.max(0.8, (ev.dDurationMs || 2500) / 1000);
           rawCues.push({ id: rawCues.length, start, end: start + dur, text, translated: "" });
+        }
+        // Bilibili BCC JSON subtitle format: { body: [{ from, to, content }] }
+        if (!rawCues.length && Array.isArray(json?.body)) {
+          for (const item of json.body) {
+            const text = cleanSubtitleText(item?.content || "");
+            const start = Number(item?.from);
+            const end = Number(item?.to);
+            if (!text || !Number.isFinite(start) || !Number.isFinite(end)) continue;
+            rawCues.push({ id: rawCues.length, start, end: Math.max(start + 0.5, end), text, translated: "" });
+          }
         }
       } catch { return null; }
     } else if (/^WEBVTT\b/i.test(trimmed) || /\d{1,2}:\d{2}[.,]\d{3}\s*-->\s*\d{1,2}:\d{2}/.test(trimmed)) {
@@ -385,11 +428,33 @@
     }
   });
 
+  function probeYouTubeHasCaptions(videoId) {
+    if (!videoId) return null;
+    let result = null;
+    const onRes = (e) => {
+      const d = e?.detail;
+      if (d && (!d.videoId || d.videoId === videoId) && typeof d.hasTracks === "boolean") {
+        result = d.hasTracks;
+      }
+    };
+    window.addEventListener("__sub_everything_yt_probe_res__", onRes, { once: true });
+    try { window.dispatchEvent(new CustomEvent("__sub_everything_yt_probe_req__")); } catch { /* ignore */ }
+    window.removeEventListener("__sub_everything_yt_probe_res__", onRes);
+    return result;
+  }
+
   function hasDetectableCaptions(v) {
     if (!v) return false;
     if (getCustomSelector()) return true;
     if (interceptedCache?.mediaKey === getMediaKey(v) && interceptedCache.cues.length > 0) return true;
-    if (siteKind === "youtube") return Boolean(getYouTubeVideoId() || document.querySelector(".ytp-caption-segment"));
+    if (siteKind === "youtube") {
+      if (document.querySelector(".ytp-caption-segment")) return true;
+      const vid = getYouTubeVideoId();
+      if (!vid) return false;
+      const probed = probeYouTubeHasCaptions(vid);
+      if (probed !== null) return probed;
+      return true;
+    }
     if (pickHtml5TextTrack(v)) return true;
     if (siteAdapter?.captionSelector && document.querySelector(siteAdapter.captionSelector)) return true;
     if (siteKind === "udemy" && document.querySelector('[data-purpose="captions-dropdown-button"]')) return true;
@@ -551,12 +616,37 @@
       if (list.length > 0) break;
       await new Promise((r) => setTimeout(r, 150));
     }
+    // Fallback for players (e.g. Vimeo) that reset track.mode="disabled" or block cross-origin track.cues
+    // while exposing a fetchable <track src="https://...vtt"> URL in the DOM.
+    if (!list.length && v) {
+      const trackEls = Array.from(v.querySelectorAll("track[src]")).filter((el) => {
+        const src = el.getAttribute("src") || el.src || "";
+        return /^https?:\/\//i.test(src) && (!el.kind || el.kind === "subtitles" || el.kind === "captions");
+      });
+      const matchedEl =
+        trackEls.find((el) => (el.srclang || "").split("-")[0].toLowerCase() === lang) ||
+        trackEls.find((el) => /^en\b/i.test(el.srclang || "")) ||
+        trackEls[0];
+      if (matchedEl?.src) {
+        try {
+          const res = await fetch(matchedEl.src);
+          if (res.ok) {
+            const raw = await res.text();
+            const parsed = parseInterceptedSubtitle(matchedEl.src, raw);
+            if (parsed?.cues?.length) {
+              return { meta: info, lang: parsed.lang || lang, cues: parsed.cues, seenKeys: new Set(), gated: false, textTrack: null };
+            }
+          }
+        } catch { /* fall through to live DOM */ }
+      }
+    }
     return { meta: info, lang, cues: list, seenKeys: seen, gated: list.length === 0, textTrack: track };
   }
 
   const LANG_NAMES = {
     vi: "Vietnamese", en: "English", ja: "Japanese", ko: "Korean", zh: "Chinese",
-    es: "Spanish", pt: "Portuguese", fr: "French", de: "German", id: "Indonesian",
+    es: "Spanish", pt: "Portuguese", fr: "French", de: "German", it: "Italian",
+    nl: "Dutch", pl: "Polish", uk: "Ukrainian", sv: "Swedish", id: "Indonesian",
     th: "Thai", hi: "Hindi", ru: "Russian", ar: "Arabic", tr: "Turkish",
   };
   const NANO_ATTESTED_LANGS = new Set(["de", "en", "es", "fr", "ja"]);
@@ -844,6 +934,10 @@
       };
     }
 
+    if (preferFast) {
+      const fast = await tryTranslator();
+      if (fast) return fast;
+    }
     if (preferred === "qwen") return tryQwenOffscreen();
     if (preferred === "translator" || (preferred === "auto" && (preferFast || !NANO_ATTESTED_LANGS.has(tLang)))) {
       return (await tryTranslator()) || (await tryNano());
@@ -876,7 +970,10 @@
   }
 
   function mountShadowUi() {
-    if (shadowHost && shadowHost.isConnected) return;
+    if (shadowHost) {
+      ensureShadowHostConnected();
+      return;
+    }
     shadowHost = document.createElement("div");
     shadowHost.setAttribute(HOST_ATTR, "1");
     Object.assign(shadowHost.style, {
@@ -893,16 +990,21 @@
         * { box-sizing: border-box; }
         .fab-wrap { position: absolute; top: 14px; right: 14px; pointer-events: auto; display: none; flex-direction: column; align-items: flex-end; gap: 8px; }
         .fab-wrap.is-visible { display: flex; }
-        .fab { position: relative; width: 40px; height: 40px; padding: 0; border-radius: 10px; border: 1px solid oklch(32% 0.012 44); background: oklch(18% 0.011 42); display: grid; place-items: center; cursor: pointer; opacity: 0.72; transition: opacity 140ms ease, transform 140ms ease; }
+        .fab { position: relative; width: 40px; height: 40px; padding: 0; border-radius: 10px; border: 1px solid oklch(32% 0.012 44); background: oklch(18% 0.011 42); display: grid; place-items: center; cursor: grab; touch-action: none; user-select: none; opacity: 0.72; transition: opacity 140ms ease, transform 140ms ease; }
+        .fab.is-dragging { cursor: grabbing; opacity: 1; }
         .fab:hover, .fab:focus-visible, .fab[aria-expanded="true"] { opacity: 1; transform: translateY(-1px); }
-        .fab-dot { position: absolute; top: 6px; right: 6px; width: 7px; height: 7px; border-radius: 999px; background: oklch(74% 0.125 30); display: none; }
-        .fab-dot.is-visible { display: block; }
+        .fab-dot { position: absolute; top: -4px; right: -4px; width: 17px; height: 17px; border-radius: 999px; background: oklch(74% 0.125 30); color: oklch(16% 0.01 40); border: 1.5px solid oklch(18% 0.011 42); display: none; place-items: center; box-shadow: 0 2px 6px oklch(0% 0 0 / 0.35); }
+        .fab-dot.is-visible { display: grid; }
         .prompt-card { width: 280px; padding: 14px; border-radius: 10px; background: oklch(98.8% 0.0045 80); color: oklch(21% 0.012 38); border: 1px solid oklch(86% 0.009 55); box-shadow: 0 14px 28px oklch(14% 0.01 40 / 0.4); display: none; flex-direction: column; gap: 10px; }
         .prompt-card.is-open { display: flex; }
         .prompt-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; font-weight: 600; }
         .prompt-close { width: 28px; height: 28px; border: 0; border-radius: 6px; background: transparent; color: oklch(45% 0.013 45); cursor: pointer; font-size: 14px; }
         .prompt-desc { margin: 0; font-size: 12.5px; color: oklch(45% 0.013 45); line-height: 1.45; }
+        .prompt-whisper-hint { display: none; align-items: center; gap: 8px; padding: 9px 11px; border-radius: 8px; background: oklch(95% 0.032 62); border: 1px solid oklch(83% 0.075 48); color: oklch(26% 0.03 38); font-size: 12px; font-weight: 600; line-height: 1.35; }
+        .prompt-whisper-hint.is-visible { display: flex; }
         .prompt-cta { min-height: 40px; padding: 0 12px; border: 0; border-radius: 8px; background: oklch(18% 0.011 42); color: oklch(96.5% 0.006 70); font-size: 13px; font-weight: 600; cursor: pointer; }
+        .prompt-cta.is-secondary { min-height: 34px; background: transparent; color: oklch(36% 0.014 44); border: 1px solid oklch(82% 0.012 52); font-size: 12px; font-weight: 500; }
+        .prompt-cta.is-secondary:hover { background: oklch(95% 0.008 72); }
         .prompt-cta:disabled { opacity: 0.55; cursor: not-allowed; }
         .prompt-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: oklch(45% 0.013 45); }
         .prompt-foot label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
@@ -912,18 +1014,35 @@
         .hud.is-visible { display: flex; }
         .hud.is-idle { opacity: 0.16; }
         .hud:hover, .hud:focus-within { opacity: 1; }
-        .hud-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: oklch(78% 0.01 62); white-space: nowrap; }
+        .hud.is-collapsed { width: 36px; height: 36px; padding: 0; gap: 0; border-radius: 10px; justify-content: center; cursor: pointer; }
+        .hud.is-collapsed .hud-item, .hud.is-collapsed .hud-status { display: none; }
+        .hud.is-collapsed .hud-collapse { width: 100%; height: 100%; min-height: 0; padding: 0; border: 0; border-radius: 10px; display: grid; place-items: center; position: relative; }
+        .hud.is-collapsed .hud-collapse-icon-open { display: none; }
+        .hud.is-collapsed .hud-collapse-icon-closed { display: grid; place-items: center; }
+        .hud:not(.is-collapsed) .hud-collapse-icon-closed { display: none; }
+        .hud-collapse-dot { position: absolute; top: 5px; right: 5px; width: 6px; height: 6px; border-radius: 999px; background: oklch(74% 0.125 30); }
+        .hud-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: oklch(78% 0.01 62); white-space: nowrap; cursor: grab; touch-action: none; user-select: none; }
+        .hud.is-dragging, .hud.is-dragging .hud-status, .hud.is-dragging .hud-collapse { cursor: grabbing; opacity: 1; }
         .hud-dot { width: 7px; height: 7px; border-radius: 999px; background: oklch(74% 0.125 30); }
         .hud-btn { min-height: 28px; padding: 0 8px; border-radius: 6px; border: 1px solid oklch(30% 0.012 44); background: transparent; color: oklch(88% 0.006 70); font-size: 11.5px; font-weight: 500; cursor: pointer; white-space: nowrap; }
         .hud-btn:hover { background: oklch(24% 0.012 42); color: oklch(96.5% 0.006 70); }
         .hud-btn[aria-pressed="true"] { background: oklch(26% 0.02 38); border-color: oklch(74% 0.125 30 / 0.55); color: oklch(91% 0.095 82); }
-        .hud-close { border-color: transparent; color: oklch(78% 0.01 62); min-width: 28px; padding: 0; }
-        .sub-overlay { position: absolute; left: 50%; bottom: 64px; transform: translateX(-50%); max-width: 84%; pointer-events: auto; text-align: center; cursor: grab; touch-action: none; display: none; }
+        .hud-float-wrap { position: relative; display: inline-flex; }
+        .hud-menu { position: absolute; top: calc(100% + 6px); right: 0; min-width: 192px; padding: 4px; border-radius: 8px; background: oklch(18% 0.011 42 / 0.97); border: 1px solid oklch(32% 0.012 44); box-shadow: 0 10px 24px oklch(0% 0 0 / 0.45); display: none; flex-direction: column; gap: 2px; z-index: 10; }
+        .hud-menu.is-open { display: flex; }
+        .hud-menu-item { width: 100%; min-height: 30px; padding: 5px 10px; border: 0; border-radius: 6px; background: transparent; color: oklch(92% 0.006 70); font-size: 12px; font-weight: 500; text-align: left; cursor: pointer; white-space: nowrap; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+        .hud-menu-item:hover { background: oklch(25% 0.012 42); color: oklch(98% 0.006 70); }
+        .hud-menu-item.is-active { color: oklch(91% 0.095 82); }
+        .hud-menu-item.is-hidden { display: none; }
+        .hud-close, .hud-collapse { border-color: transparent; color: oklch(78% 0.01 62); min-width: 28px; padding: 0; display: inline-grid; place-items: center; }
+        .sub-overlay { position: absolute; left: 50%; bottom: 64px; transform: translateX(-50%); max-width: 84%; pointer-events: auto; text-align: center; cursor: grab; touch-action: none; display: none; user-select: none; }
         .sub-overlay.is-visible { display: block; }
-        .sub-box { background: oklch(13% 0.009 42); border: 1px solid oklch(32% 0.012 44); border-radius: 8px; padding: 9px 15px 10px; }
-        .sub-src { color: oklch(96.5% 0.006 70); font-size: var(--sub-src-size, 15px); font-weight: 400; line-height: 1.45; }
+        .sub-overlay.is-pip-open { display: none; }
+        .sub-overlay.is-dragging { cursor: grabbing; }
+        .sub-box { background: oklch(13% 0.009 42 / 0.62); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); border: 1px solid oklch(100% 0 0 / 0.14); border-radius: 10px; padding: 9px 15px 10px; box-shadow: 0 4px 18px oklch(0% 0 0 / 0.25); }
+        .sub-src { color: oklch(97% 0.006 70); font-size: var(--sub-src-size, 15px); font-weight: 400; line-height: 1.45; text-shadow: 0 1px 2px oklch(0% 0 0 / 0.78); }
         .sub-src.is-hidden { display: none; }
-        .sub-tr { margin-top: 3px; color: oklch(91% 0.095 82); font-size: var(--sub-tr-size, 18px); font-weight: 600; line-height: 1.5; padding-block: 0.06em; transition: filter 140ms ease, opacity 140ms ease; }
+        .sub-tr { margin-top: 3px; color: oklch(92% 0.095 82); font-size: var(--sub-tr-size, 18px); font-weight: 600; line-height: 1.5; padding-block: 0.06em; text-shadow: 0 1px 2px oklch(0% 0 0 / 0.8); transition: filter 140ms ease, opacity 140ms ease; }
         .sub-overlay.is-study:not(.is-paused):not(.is-word-open) .sub-tr { filter: blur(6px); opacity: 0.72; }
         .sub-overlay.is-study:hover .sub-tr,
         .sub-overlay.is-study.is-paused .sub-tr,
@@ -939,7 +1058,7 @@
         .word-pop-btn { min-height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid oklch(32% 0.012 44); background: transparent; color: oklch(96.5% 0.006 70); font-size: 11.5px; font-weight: 500; white-space: nowrap; cursor: pointer; }
         .word-pop-btn:hover { background: oklch(24% 0.012 42); }
         .word-pop-close { border: 0; background: transparent; color: oklch(78% 0.01 62); cursor: pointer; font-size: 13px; padding: 2px 4px; }
-        .hud-btn.is-hidden { display: none; }
+        .hud-btn.is-hidden, .hud-float-wrap.is-hidden { display: none; }
       </style>
 
       <div class="fab-wrap" id="fab-wrap">
@@ -948,7 +1067,13 @@
             <rect x="4" y="7" width="11" height="3.2" rx="1.6" fill="#f5f1ea"/>
             <rect x="4" y="13.4" width="16" height="3.6" rx="1.8" fill="#f2cf7e"/>
           </svg>
-          <span class="fab-dot" id="fab-dot"></span>
+          <span class="fab-dot" id="fab-dot" aria-hidden="true">
+            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="2" width="6" height="11" rx="3"/>
+              <path d="M5 10v1a7 7 0 0 0 14 0v-1"/>
+              <line x1="12" y1="18" x2="12" y2="22"/>
+            </svg>
+          </span>
         </button>
         <div class="prompt-card" id="prompt-card" role="dialog">
           <div class="prompt-head">
@@ -956,6 +1081,14 @@
             <button class="prompt-close" id="prompt-close" type="button" aria-label="Close">✕</button>
           </div>
           <p class="prompt-desc" id="prompt-desc">Captions detected on this video. Click once to translate locally.</p>
+          <div class="prompt-whisper-hint" id="prompt-whisper-hint">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex:0 0 auto">
+              <rect x="9" y="2" width="6" height="11" rx="3"/>
+              <path d="M5 10v1a7 7 0 0 0 14 0v-1"/>
+              <line x1="12" y1="18" x2="12" y2="22"/>
+            </svg>
+            <span>Click toolbar icon (top-right) → Start Whisper AI</span>
+          </div>
           <button class="prompt-cta" id="prompt-cta" type="button">Enable subtitles</button>
           <div class="prompt-foot">
             <label><input type="checkbox" id="prompt-auto" /> <span>Always on this site</span></label>
@@ -969,16 +1102,34 @@
 
       <div class="hud" id="hud" role="toolbar">
         <span class="hud-status"><span class="hud-dot"></span><span id="hud-engine">Loading…</span></span>
-        <button class="hud-btn" id="hud-study" type="button" aria-pressed="false" title="Study Mode: blur translation until pause, click words to look up, A/S/D keys">Study</button>
-        <button class="hud-btn is-hidden" id="hud-autopause" type="button" aria-pressed="false" title="Auto-pause at the end of each subtitle line">⏸ Line</button>
-        <button class="hud-btn" id="hud-pip" type="button" aria-pressed="false" title="Open always-on-top floating subtitle bar (Document PiP)">PiP</button>
-        <button class="hud-btn" id="hud-tone" type="button" aria-pressed="false">Natural</button>
-        <button class="hud-btn" id="hud-display" type="button" aria-pressed="true">Bilingual</button>
-        <button class="hud-btn" id="hud-save" type="button">Save</button>
-        <button class="hud-btn hud-close" id="hud-close" type="button" aria-label="Close">✕</button>
+        <button class="hud-btn hud-item" id="hud-study" type="button" aria-pressed="false" title="Study Mode: blur translation until pause, click words to look up, A/S/D keys">Study</button>
+        <button class="hud-btn hud-item is-hidden" id="hud-autopause" type="button" aria-pressed="false" title="Auto-pause at the end of each subtitle line">⏸ Line</button>
+        <div class="hud-float-wrap hud-item" id="hud-float-wrap">
+          <button class="hud-btn" id="hud-float" type="button" aria-haspopup="menu" aria-expanded="false" aria-pressed="false" title="Float subtitles outside video">Float ▾</button>
+          <div class="hud-menu" id="hud-float-menu" role="menu">
+            <button class="hud-menu-item" id="hud-float-page" type="button" role="menuitem">Float on page</button>
+            <button class="hud-menu-item" id="hud-pip" type="button" role="menuitem">Floating window (PiP)</button>
+          </div>
+        </div>
+        <button class="hud-btn hud-item" id="hud-tone" type="button" aria-pressed="false">Natural</button>
+        <button class="hud-btn hud-item" id="hud-display" type="button" aria-pressed="true">Bilingual</button>
+        <button class="hud-btn hud-item" id="hud-save" type="button">Save</button>
+        <button class="hud-btn hud-item hud-close" id="hud-close" type="button" aria-label="Close" title="Turn off subtitles">✕</button>
+        <button class="hud-btn hud-collapse" id="hud-collapse" type="button" aria-expanded="true" title="Collapse toolbar">
+          <svg class="hud-collapse-icon-open" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span class="hud-collapse-icon-closed" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+              <rect x="4" y="7" width="11" height="3.2" rx="1.6" fill="#f5f1ea"/>
+              <rect x="4" y="13.4" width="16" height="3.6" rx="1.8" fill="#f2cf7e"/>
+            </svg>
+            <span class="hud-collapse-dot"></span>
+          </span>
+        </button>
       </div>
 
-      <div class="sub-overlay" id="sub-overlay" title="Drag vertically to reposition">
+      <div class="sub-overlay" id="sub-overlay" title="Drag anywhere to reposition · Double-click to reset">
         <div class="word-pop" id="word-pop" role="dialog" aria-label="Word lookup">
           <div class="word-pop-head">
             <span class="word-pop-term" id="word-pop-term"></span>
@@ -1004,6 +1155,7 @@
       promptCard: shadow.getElementById("prompt-card"),
       promptTitle: shadow.getElementById("prompt-title"),
       promptDesc: shadow.getElementById("prompt-desc"),
+      promptWhisperHint: shadow.getElementById("prompt-whisper-hint"),
       promptCta: shadow.getElementById("prompt-cta"),
       promptClose: shadow.getElementById("prompt-close"),
       promptAuto: shadow.getElementById("prompt-auto"),
@@ -1013,10 +1165,15 @@
       hudEngine: shadow.getElementById("hud-engine"),
       hudStudy: shadow.getElementById("hud-study"),
       hudAutoPause: shadow.getElementById("hud-autopause"),
+      hudFloatWrap: shadow.getElementById("hud-float-wrap"),
+      hudFloat: shadow.getElementById("hud-float"),
+      hudFloatMenu: shadow.getElementById("hud-float-menu"),
+      hudFloatPage: shadow.getElementById("hud-float-page"),
       hudPip: shadow.getElementById("hud-pip"),
       hudTone: shadow.getElementById("hud-tone"),
       hudDisplay: shadow.getElementById("hud-display"),
       hudSave: shadow.getElementById("hud-save"),
+      hudCollapse: shadow.getElementById("hud-collapse"),
       hudClose: shadow.getElementById("hud-close"),
       subOverlay: shadow.getElementById("sub-overlay"),
       subSrc: shadow.getElementById("sub-src"),
@@ -1029,8 +1186,107 @@
       wordPopClose: shadow.getElementById("word-pop-close"),
     };
 
+    // Shared 2D drag for both FAB icon and HUD/collapsed icon — drags inside video AND freely outside onto the web page
+    let suppressIconClick = false;
+    function wireCornerDrag(handleEl, boxEl) {
+      let down = false, moved = false, startX = 0, startY = 0, startVpTop = 14, startVpRight = 14;
+      handleEl.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        down = true;
+        moved = false;
+        const bRect = boxEl.getBoundingClientRect();
+        startX = e.clientX;
+        startY = e.clientY;
+        startVpTop = bRect.top;
+        startVpRight = window.innerWidth - bRect.right;
+        try { handleEl.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+      });
+      handleEl.addEventListener("pointermove", (e) => {
+        if (!down) return;
+        const dx = e.clientX - startX;
+        const dy = e.clientY - startY;
+        if (!moved && Math.hypot(dx, dy) < 5) return;
+        if (!moved) {
+          moved = true;
+          boxEl.classList.add("is-dragging");
+          handleEl.classList.add("is-dragging");
+        }
+        const bRect = boxEl.getBoundingClientRect();
+        const vpTop = Math.max(8, Math.min(window.innerHeight - bRect.height - 8, Math.round(startVpTop + dy)));
+        const vpRight = Math.max(8, Math.min(window.innerWidth - bRect.width - 8, Math.round(startVpRight - dx)));
+
+        const canFree = !document.fullscreenElement && window === window.top;
+        const pRect = (shadowHost?.parentElement || player)?.getBoundingClientRect();
+        const insidePlayer = pRect && pRect.width > 0 && pRect.height > 0
+          && vpTop >= pRect.top - 8
+          && vpTop + bRect.height <= pRect.bottom + 8
+          && (window.innerWidth - vpRight) <= pRect.right + 8
+          && (window.innerWidth - vpRight - bRect.width) >= pRect.left - 8;
+
+        if (canFree && (settings.hudFree || !insidePlayer)) {
+          if (!settings.hudFree) {
+            settings.hudFree = true;
+            mountHudInCurrentMode();
+            try { handleEl.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+          }
+          settings.hudFreeTopPx = vpTop;
+          settings.hudFreeRightPx = vpRight;
+          ui.fabWrap.style.top = `${vpTop}px`;
+          ui.fabWrap.style.right = `${vpRight}px`;
+          ui.hud.style.top = `${vpTop}px`;
+          ui.hud.style.right = `${vpRight}px`;
+        } else if (pRect && pRect.width > 0 && pRect.height > 0) {
+          const maxTop = Math.max(14, Math.round(pRect.height - bRect.height - 8));
+          const maxRight = Math.max(14, Math.round(pRect.width - bRect.width - 8));
+          const nextTop = Math.max(8, Math.min(maxTop, Math.round(vpTop - pRect.top)));
+          const nextRight = Math.max(8, Math.min(maxRight, Math.round(vpRight - (window.innerWidth - pRect.right))));
+          settings.hudTopPx = nextTop;
+          settings.hudRightPx = nextRight;
+          ui.fabWrap.style.top = `${nextTop}px`;
+          ui.fabWrap.style.right = `${nextRight}px`;
+          ui.hud.style.top = `${nextTop}px`;
+          ui.hud.style.right = `${nextRight}px`;
+        }
+      });
+      const finish = () => {
+        if (!down) return;
+        down = false;
+        boxEl.classList.remove("is-dragging");
+        handleEl.classList.remove("is-dragging");
+        if (moved) {
+          suppressIconClick = true;
+          setTimeout(() => { suppressIconClick = false; }, 0);
+          safeStorageSet({
+            hudTopPx: settings.hudTopPx,
+            hudRightPx: settings.hudRightPx,
+            hudFree: Boolean(settings.hudFree),
+            hudFreeTopPx: settings.hudFreeTopPx,
+            hudFreeRightPx: settings.hudFreeRightPx,
+          });
+        }
+      };
+      handleEl.addEventListener("pointerup", finish);
+      handleEl.addEventListener("pointercancel", finish);
+    }
+
+    wireCornerDrag(ui.fab, ui.fabWrap);
+    wireCornerDrag(ui.hudCollapse, ui.hud);
+    const hudStatusEl = shadow.querySelector(".hud-status");
+    if (hudStatusEl) {
+      wireCornerDrag(hudStatusEl, ui.hud);
+      hudStatusEl.addEventListener("dblclick", (e) => {
+        e.stopPropagation();
+        settings.hudFree = false;
+        settings.hudTopPx = 14;
+        settings.hudRightPx = 14;
+        renderUiState();
+        safeStorageSet({ hudFree: false, hudTopPx: 14, hudRightPx: 14 });
+      });
+    }
+
     ui.fab.addEventListener("click", (e) => {
       e.stopPropagation();
+      if (suppressIconClick) return;
       promptOpen = !promptOpen;
       renderUiState();
     });
@@ -1077,10 +1333,49 @@
       await safeStorageSet({ autoPause: settings.autoPause });
       renderUiState();
     });
+    const closeFloatMenu = () => {
+      ui.hudFloatMenu?.classList.remove("is-open");
+      ui.hudFloat?.setAttribute("aria-expanded", "false");
+    };
+    ui.hudFloat.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const willOpen = !ui.hudFloatMenu.classList.contains("is-open");
+      ui.hudFloatMenu.classList.toggle("is-open", willOpen);
+      ui.hudFloat.setAttribute("aria-expanded", String(willOpen));
+    });
+    ui.hudFloatPage.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      closeFloatMenu();
+      if (settings.overlayFree) {
+        settings.overlayFree = false;
+        settings.overlayLeftPct = 50;
+        settings.overlayBottomPx = 64;
+      } else {
+        if (pipWin && !pipWin.closed) closeDocumentPip();
+        settings.overlayFree = true;
+        // Place neatly below the video player when room exists, otherwise near bottom of viewport
+        const pRect = (shadowHost?.parentElement || player)?.getBoundingClientRect();
+        const belowSpace = pRect ? window.innerHeight - pRect.bottom : 0;
+        settings.overlayFreeLeftPct = 50;
+        settings.overlayFreeBottomPx = belowSpace >= 84
+          ? Math.max(20, Math.round(belowSpace - 76))
+          : 28;
+      }
+      await safeStorageSet({
+        overlayFree: settings.overlayFree,
+        overlayLeftPct: settings.overlayLeftPct,
+        overlayBottomPx: settings.overlayBottomPx,
+        overlayFreeLeftPct: settings.overlayFreeLeftPct,
+        overlayFreeBottomPx: settings.overlayFreeBottomPx,
+      });
+      renderUiState();
+    });
     ui.hudPip.addEventListener("click", (e) => {
       e.stopPropagation();
+      closeFloatMenu();
       toggleDocumentPip();
     });
+    document.addEventListener("click", closeFloatMenu);
     ui.hudTone.addEventListener("click", async (e) => {
       e.stopPropagation();
       settings.tone = settings.tone === "natural" ? "terms" : "natural";
@@ -1110,6 +1405,14 @@
       await safeStorageSet({ savedNotes: next });
       ui.hudSave.textContent = "Saved ✓";
       setTimeout(() => { if (ui.hudSave) ui.hudSave.textContent = "Save"; }, 1200);
+    });
+    ui.hudCollapse.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (suppressIconClick) return;
+      settings.hudCollapsed = !settings.hudCollapsed;
+      await safeStorageSet({ hudCollapsed: settings.hudCollapsed });
+      renderUiState();
+      resetHudIdle();
     });
     ui.hudClose.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -1159,28 +1462,151 @@
       setTimeout(() => { if (ui.wordPopSave) ui.wordPopSave.textContent = "Save word"; }, 1200);
     });
 
-    // Vertical drag for subtitle overlay (skip when clicking words or lookup dialog)
-    let dragY = 0, startBottom = settings.overlayBottomPx || 64;
+    // Free 2D drag (X + Y) — stays inside player by default, auto-detaches to viewport when dragged outside video
+    let dragX = 0, dragY = 0, startCenterX = 0, startVpBottom = 0;
     ui.subOverlay.addEventListener("pointerdown", (e) => {
       if (e.target?.closest?.(".se-word, .word-pop")) return;
+      const oRect = ui.subOverlay.getBoundingClientRect();
+      dragX = e.clientX;
       dragY = e.clientY;
-      startBottom = parseFloat(ui.subOverlay.style.bottom) || settings.overlayBottomPx || 64;
-      ui.subOverlay.setPointerCapture(e.pointerId);
+      startCenterX = oRect.left + oRect.width / 2;
+      startVpBottom = window.innerHeight - oRect.bottom;
+      ui.subOverlay.classList.add("is-dragging");
+      try { ui.subOverlay.setPointerCapture(e.pointerId); } catch { /* ignore */ }
     });
     ui.subOverlay.addEventListener("pointermove", (e) => {
-      if (!ui.subOverlay.hasPointerCapture(e.pointerId)) return;
-      const next = Math.max(44, Math.min(280, Math.round(startBottom + (dragY - e.clientY))));
-      ui.subOverlay.style.bottom = `${next}px`;
-      settings.overlayBottomPx = next;
+      if (!ui.subOverlay.classList.contains("is-dragging")) return;
+      const oRect = ui.subOverlay.getBoundingClientRect();
+      const halfW = Math.min(oRect.width / 2, window.innerWidth * 0.45);
+      const vpCenterX = Math.max(halfW + 12, Math.min(window.innerWidth - halfW - 12, startCenterX + (e.clientX - dragX)));
+      const vpBottom = Math.max(12, Math.min(window.innerHeight - oRect.height - 12, Math.round(startVpBottom + (dragY - e.clientY))));
+
+      const canFree = !document.fullscreenElement && window === window.top;
+      const pRect = (shadowHost?.parentElement || player)?.getBoundingClientRect();
+
+      if (canFree && settings.overlayFree) {
+        const freeLeftPct = Math.round((vpCenterX / window.innerWidth) * 1000) / 10;
+        ui.subOverlay.style.left = `${freeLeftPct}%`;
+        ui.subOverlay.style.bottom = `${vpBottom}px`;
+        settings.overlayFreeLeftPct = freeLeftPct;
+        settings.overlayFreeBottomPx = vpBottom;
+      } else if (pRect && pRect.width > 0 && pRect.height > 0) {
+        const pHalfW = Math.min(oRect.width / 2, pRect.width * 0.45);
+        const relLeftPx = Math.max(pHalfW + 12, Math.min(pRect.width - pHalfW - 12, vpCenterX - pRect.left));
+        const nextLeftPct = Math.round((relLeftPx / pRect.width) * 1000) / 10;
+        const maxBottom = Math.max(280, Math.round(pRect.height - oRect.height - 16));
+        const nextBottom = Math.max(20, Math.min(maxBottom, Math.round(vpBottom - (window.innerHeight - pRect.bottom))));
+        ui.subOverlay.style.left = `${nextLeftPct}%`;
+        ui.subOverlay.style.bottom = `${nextBottom}px`;
+        settings.overlayLeftPct = nextLeftPct;
+        settings.overlayBottomPx = nextBottom;
+      }
     });
-    ui.subOverlay.addEventListener("pointerup", () => {
-      safeStorageSet({ overlayBottomPx: settings.overlayBottomPx });
+    const finishDrag = () => {
+      if (!ui.subOverlay.classList.contains("is-dragging")) return;
+      ui.subOverlay.classList.remove("is-dragging");
+      safeStorageSet({
+        overlayLeftPct: settings.overlayLeftPct,
+        overlayBottomPx: settings.overlayBottomPx,
+        overlayFree: Boolean(settings.overlayFree),
+        overlayFreeLeftPct: settings.overlayFreeLeftPct,
+        overlayFreeBottomPx: settings.overlayFreeBottomPx,
+      });
+    };
+    ui.subOverlay.addEventListener("pointerup", finishDrag);
+    ui.subOverlay.addEventListener("pointercancel", finishDrag);
+    ui.subOverlay.addEventListener("dblclick", (e) => {
+      if (e.target?.closest?.(".se-word, .word-pop")) return;
+      settings.overlayFree = false;
+      settings.overlayLeftPct = 50;
+      settings.overlayBottomPx = 64;
+      mountOverlayInCurrentMode();
+      ui.subOverlay.style.left = "50%";
+      ui.subOverlay.style.bottom = "64px";
+      safeStorageSet({ overlayFree: false, overlayLeftPct: 50, overlayBottomPx: 64 });
     });
 
     ensurePositioned(player);
     player.appendChild(shadowHost);
     player.addEventListener("mousemove", resetHudIdle, { passive: true });
     renderUiState();
+  }
+
+  function ensureFreeOverlayHost() {
+    if (freeOverlayHost && freeOverlayHost.isConnected) return freeOverlayShadow;
+    freeOverlayHost = document.createElement("div");
+    freeOverlayHost.setAttribute("data-sub-everything-free-overlay", "1");
+    Object.assign(freeOverlayHost.style, {
+      position: "fixed",
+      inset: "0",
+      pointerEvents: "none",
+      zIndex: "2147483641",
+    });
+    freeOverlayShadow = freeOverlayHost.attachShadow({ mode: "open" });
+    const baseStyle = shadow?.querySelector("style");
+    if (baseStyle) freeOverlayShadow.appendChild(baseStyle.cloneNode(true));
+    document.documentElement.appendChild(freeOverlayHost);
+    return freeOverlayShadow;
+  }
+
+  function syncFreeOverlayVisibility() {
+    if (!freeOverlayHost) return;
+    // Hide floating viewport overlay only when video is both scrolled off-screen and paused
+    const shouldHide = !videoInView && Boolean(video?.paused);
+    freeOverlayHost.style.display = shouldHide ? "none" : "";
+  }
+
+  function ensureShadowHostConnected() {
+    if (!shadowHost) return;
+    if (!video || !video.isConnected) {
+      const next = findBestVideo();
+      if (next) video = next;
+    }
+    if (!video || !video.isConnected) return;
+    const fs = document.fullscreenElement;
+    const target = fs && fs !== video && fs.contains(video) ? fs : findPlayerContainer(video);
+    if (!target) return;
+    player = target;
+    if (!shadowHost.isConnected || shadowHost.parentElement !== target) {
+      ensurePositioned(target);
+      target.appendChild(shadowHost);
+      target.removeEventListener("mousemove", resetHudIdle);
+      target.addEventListener("mousemove", resetHudIdle, { passive: true });
+    }
+  }
+
+  function mountOverlayInCurrentMode() {
+    if (!ui.subOverlay || !shadow) return;
+    const canFree = !document.fullscreenElement && window === window.top;
+    const useFree = Boolean(settings.overlayFree) && canFree;
+    const useHudFree = Boolean(settings.hudFree) && canFree;
+    if (useFree) {
+      const fShadow = ensureFreeOverlayHost();
+      if (ui.subOverlay.parentNode !== fShadow) fShadow.appendChild(ui.subOverlay);
+      syncFreeOverlayVisibility();
+    } else {
+      ensureShadowHostConnected();
+      if (ui.subOverlay.parentNode !== shadow) shadow.appendChild(ui.subOverlay);
+      if (freeOverlayHost && !useHudFree) freeOverlayHost.style.display = "none";
+    }
+  }
+
+  function mountHudInCurrentMode() {
+    if (!ui.fabWrap || !ui.hud || !shadow) return;
+    const canFree = !document.fullscreenElement && window === window.top;
+    const useHudFree = Boolean(settings.hudFree) && canFree;
+    const useSubFree = Boolean(settings.overlayFree) && canFree;
+    if (useHudFree) {
+      const fShadow = ensureFreeOverlayHost();
+      if (ui.fabWrap.parentNode !== fShadow) fShadow.appendChild(ui.fabWrap);
+      if (ui.hud.parentNode !== fShadow) fShadow.appendChild(ui.hud);
+      syncFreeOverlayVisibility();
+    } else {
+      ensureShadowHostConnected();
+      if (ui.fabWrap.parentNode !== shadow) shadow.appendChild(ui.fabWrap);
+      if (ui.hud.parentNode !== shadow) shadow.appendChild(ui.hud);
+      if (freeOverlayHost && !useSubFree) freeOverlayHost.style.display = "none";
+    }
   }
 
   function resetHudIdle() {
@@ -1190,13 +1616,19 @@
     if (active) idleTimer = setTimeout(() => ui.hud?.classList.add("is-idle"), 2400);
   }
 
+  let lastReportedNeedsWhisper = null;
+
   function renderUiState() {
     if (!ui.fabWrap) return;
     const isHiddenDomain = Boolean(settings.hiddenDomains?.[hostName]);
     const hasCC = hasDetectableCaptions(video);
+    const needsWhisper = Boolean(video) && !active && !isHiddenDomain && !hasCC;
 
     ui.fabWrap.classList.toggle("is-visible", Boolean(video) && !active && !isHiddenDomain);
     ui.fabDot.classList.toggle("is-visible", !hasCC);
+    ui.fab.title = hasCC
+      ? "Sub Everything (Alt+S)"
+      : "No captions detected — Click toolbar icon for Whisper Audio AI";
     ui.fab.setAttribute("aria-expanded", String(promptOpen));
     ui.promptCard.classList.toggle("is-open", promptOpen && !active);
     ui.promptAuto.checked = Boolean(settings.autoDomains?.[hostName]);
@@ -1204,22 +1636,63 @@
     if (hasCC) {
       ui.promptTitle.textContent = "Enable bilingual subtitles?";
       ui.promptDesc.textContent = "Captions detected on this video. Click once to translate 100% locally.";
+      ui.promptWhisperHint?.classList.remove("is-visible");
+      ui.promptCta.classList.remove("is-secondary");
       ui.promptCta.textContent = "Enable subtitles";
       ui.promptCta.disabled = false;
     } else {
-      ui.promptTitle.textContent = "No captions detected";
-      ui.promptDesc.textContent = "No CC track found. Click the Sub Everything toolbar icon to start local Whisper AI audio (~70 MB, 1-time).";
+      ui.promptTitle.textContent = "No captions · Use Whisper AI";
+      ui.promptDesc.textContent = "No CC track on this video. Use local Whisper Audio AI from the Chrome toolbar to transcribe speech (~70 MB, 1-time).";
+      ui.promptWhisperHint?.classList.add("is-visible");
+      ui.promptCta.classList.add("is-secondary");
       ui.promptCta.textContent = "Try live DOM captions";
       ui.promptCta.disabled = false;
     }
 
+    if (lastReportedNeedsWhisper !== needsWhisper) {
+      lastReportedNeedsWhisper = needsWhisper;
+      safeSendMessage({ type: "BG_TAB_CAPTION_STATE", needsWhisper });
+    }
+
     ui.hud.classList.toggle("is-visible", active);
+    const collapsed = Boolean(settings.hudCollapsed);
+    ui.hud.classList.toggle("is-collapsed", collapsed);
+    mountHudInCurrentMode();
+    const useHudFree = Boolean(settings.hudFree) && !document.fullscreenElement && window === window.top;
+    const hudTop = Math.max(8, Number((useHudFree ? settings.hudFreeTopPx : settings.hudTopPx) ?? 14));
+    const hudRight = Math.max(8, Number((useHudFree ? settings.hudFreeRightPx : settings.hudRightPx) ?? 14));
+    ui.fabWrap.style.top = `${hudTop}px`;
+    ui.fabWrap.style.right = `${hudRight}px`;
+    ui.hud.style.top = `${hudTop}px`;
+    // Keep expanded HUD inside container width if icon was dragged near left edge
+    const containerW = useHudFree
+      ? window.innerWidth
+      : ((shadowHost?.parentElement || player)?.getBoundingClientRect?.().width || 0);
+    const clampedHudRight = !collapsed && containerW > 0
+      ? Math.min(hudRight, Math.max(8, Math.round(containerW - 620 - 12)))
+      : hudRight;
+    ui.hud.style.right = `${Math.max(8, clampedHudRight)}px`;
+    if (ui.hudCollapse) {
+      ui.hudCollapse.setAttribute("aria-expanded", String(!collapsed));
+      ui.hudCollapse.title = collapsed ? "Expand Sub Everything toolbar" : "Collapse toolbar";
+    }
     ui.hudStudy.setAttribute("aria-pressed", String(Boolean(settings.studyMode)));
     ui.hudAutoPause.classList.toggle("is-hidden", !settings.studyMode);
     ui.hudAutoPause.setAttribute("aria-pressed", String(Boolean(settings.autoPause)));
-    const canPip = typeof window.documentPictureInPicture?.requestWindow === "function" && window.top === window;
+    const canTopFloat = window.top === window;
+    const canPip = typeof window.documentPictureInPicture?.requestWindow === "function" && canTopFloat;
+    const isPipOpen = Boolean(pipWin && !pipWin.closed);
+    const isFreeOpen = Boolean(settings.overlayFree) && canTopFloat && !document.fullscreenElement;
+    if (ui.hudFloatWrap) ui.hudFloatWrap.classList.toggle("is-hidden", !canTopFloat);
+    if (ui.hudFloat) ui.hudFloat.setAttribute("aria-pressed", String(isPipOpen || isFreeOpen));
+    if (ui.hudFloatPage) {
+      ui.hudFloatPage.textContent = isFreeOpen ? "Dock back to video" : "Float on page";
+      ui.hudFloatPage.classList.toggle("is-active", isFreeOpen);
+    }
     ui.hudPip.classList.toggle("is-hidden", !canPip);
-    ui.hudPip.setAttribute("aria-pressed", String(Boolean(pipWin && !pipWin.closed)));
+    ui.hudPip.textContent = isPipOpen ? "Close floating window" : "Floating window (PiP)";
+    ui.hudPip.classList.toggle("is-active", isPipOpen);
+    ui.hudPip.setAttribute("aria-pressed", String(isPipOpen));
     ui.hudTone.textContent = settings.tone === "terms" ? "Keep Terms" : "Natural";
     ui.hudTone.setAttribute("aria-pressed", String(settings.tone === "terms"));
     ui.hudDisplay.textContent = settings.display === "dual" ? "Bilingual" : "Target only";
@@ -1228,9 +1701,18 @@
     const sizes = { sm: ["13px", "15.5px"], md: ["15px", "18px"], lg: ["17.5px", "21px"] }[settings.size] || ["15px", "18px"];
     ui.subOverlay.style.setProperty("--sub-src-size", sizes[0]);
     ui.subOverlay.style.setProperty("--sub-tr-size", sizes[1]);
-    ui.subOverlay.style.bottom = `${settings.overlayBottomPx || 64}px`;
+    mountOverlayInCurrentMode();
+    const useFree = Boolean(settings.overlayFree) && !document.fullscreenElement && window === window.top;
+    if (useFree) {
+      ui.subOverlay.style.left = `${settings.overlayFreeLeftPct ?? 50}%`;
+      ui.subOverlay.style.bottom = `${settings.overlayFreeBottomPx ?? 28}px`;
+    } else {
+      ui.subOverlay.style.left = `${settings.overlayLeftPct ?? 50}%`;
+      ui.subOverlay.style.bottom = `${settings.overlayBottomPx || 64}px`;
+    }
     ui.subOverlay.classList.toggle("is-study", Boolean(settings.studyMode));
     ui.subOverlay.classList.toggle("is-paused", Boolean(video?.paused));
+    ui.subOverlay.classList.toggle("is-pip-open", Boolean(pipWin && !pipWin.closed));
     ui.subSrc.classList.toggle("is-hidden", settings.display === "target");
   }
 
@@ -1238,6 +1720,7 @@
     if (!ui.subOverlay) return;
     const paused = Boolean(video?.paused);
     ui.subOverlay.classList.toggle("is-paused", paused);
+    syncFreeOverlayVisibility();
     if (pipUi) {
       pipUi.wrap.classList.toggle("is-paused", paused);
       pipUi.playBtn.textContent = paused ? "▶" : "⏸";
@@ -1260,6 +1743,8 @@
     pipWin = null;
     pipUi = null;
     if (ui.hudPip) ui.hudPip.setAttribute("aria-pressed", "false");
+    ui.subOverlay?.classList.remove("is-pip-open");
+    renderUiState();
   }
 
   async function toggleDocumentPip() {
@@ -1332,8 +1817,12 @@
         pipWin = null;
         pipUi = null;
         if (ui.hudPip) ui.hudPip.setAttribute("aria-pressed", "false");
+        ui.subOverlay?.classList.remove("is-pip-open");
+        renderUiState();
       });
       if (ui.hudPip) ui.hudPip.setAttribute("aria-pressed", "true");
+      ui.subOverlay?.classList.add("is-pip-open");
+      renderUiState();
       syncPlayState();
       syncPipSubtitle(currentRenderedSrc || ui.subSrc?.textContent || "", ui.subTr?.textContent || "");
     } catch {
@@ -1668,7 +2157,11 @@
       const text = pending;
       pending = "";
       if (liveCache.has(text)) {
-        ui.subTr.textContent = liveCache.get(text);
+        const cached = liveCache.get(text);
+        ui.subOverlay.classList.add("is-visible");
+        setSourceText(text);
+        ui.subTr.textContent = cached;
+        syncPipSubtitle(text, cached);
         return;
       }
       inFlight = true;
@@ -1681,14 +2174,16 @@
           liveCache.set(text, tr);
           liveHistory.push(text);
           if (liveHistory.length > 10) liveHistory.shift();
-          if (active) {
+          if (active && seq === liveTranslateSeq) {
+            ui.subOverlay.classList.add("is-visible");
+            setSourceText(text);
             ui.subTr.textContent = tr;
-            syncPipSubtitle(currentRenderedSrc, tr);
+            syncPipSubtitle(text, tr);
           }
         }
       } finally {
         inFlight = false;
-        if (active && pending) setTimeout(flush, 40);
+        if (active && pending) setTimeout(flush, 25);
       }
     };
     const handleDom = () => {
@@ -1707,16 +2202,15 @@
       lastLiveText = text;
       liveTimeline.push({ start: Math.max(0, Number(video?.currentTime || 0)), text });
       if (liveTimeline.length > 30) liveTimeline.shift();
-      ui.subOverlay.classList.add("is-visible");
-      setSourceText(text);
       if (liveCache.has(text)) {
         const cached = liveCache.get(text);
+        ui.subOverlay.classList.add("is-visible");
+        setSourceText(text);
         ui.subTr.textContent = cached;
         syncPipSubtitle(text, cached);
         return;
       }
-      if (!ui.subTr.textContent) ui.subTr.textContent = "…";
-      syncPipSubtitle(text, ui.subTr.textContent);
+      // Keep previous subtitle intact until the new translation is ready (no "…" flash)
       pending = text;
       flush();
     };
@@ -1727,7 +2221,7 @@
   }
 
   function renderCurrentCue() {
-    if (!active || liveMode || !ui.subOverlay) return;
+    if (!active || liveMode || whisperActive || !ui.subOverlay) return;
     if (!cues.length) {
       ui.subOverlay.classList.remove("is-visible");
       return;
@@ -1741,11 +2235,12 @@
       ui.subOverlay.classList.remove("is-visible");
       return;
     }
+    // Keep previous subtitle on screen until this cue's translation is ready (no "…" flash)
+    if (!cur.translated) return;
     ui.subOverlay.classList.add("is-visible");
     if (cur.text !== currentRenderedSrc) setSourceText(cur.text);
-    const trOut = cur.translated || "…";
-    ui.subTr.textContent = trOut;
-    syncPipSubtitle(cur.text, trOut);
+    ui.subTr.textContent = cur.translated;
+    syncPipSubtitle(cur.text, cur.translated);
     if (settings.studyMode && settings.autoPause && !video.paused && cur.end - t <= 0.14 && lastAutoPausedCueId !== cur.id) {
       lastAutoPausedCueId = cur.id;
       video.pause();
@@ -1754,14 +2249,22 @@
   }
 
   async function pumpLookAhead() {
-    if (!active || liveMode || translating || !engine || !cues.length) return;
+    if (!active || liveMode || translating || !engine || !cues.length || !isContextAlive()) return;
     const t = video.currentTime;
-    const startIdx = cues.findIndex((c) => c.end >= t - 1 && c.start <= t + 45 && !c.translated);
+    // Prioritize the currently playing cue first with batchSize=1 so on-screen text appears 3x faster
+    let currentIdx = -1;
+    for (let i = cues.length - 1; i >= 0; i--) {
+      if (t >= cues[i].start && t <= cues[i].end && !cues[i].translated) { currentIdx = i; break; }
+    }
+    const startIdx = currentIdx !== -1
+      ? currentIdx
+      : cues.findIndex((c) => c.end >= t - 0.5 && c.start <= t + 60 && !c.translated);
     if (startIdx === -1) return;
     translating = true;
     try {
+      const targetBatchSize = currentIdx !== -1 ? 1 : engine.batchSize;
       const batch = [];
-      for (let i = startIdx; i < cues.length && batch.length < engine.batchSize; i++) {
+      for (let i = startIdx; i < cues.length && batch.length < targetBatchSize; i++) {
         if (!cues[i].translated) batch.push(cues[i]);
       }
       if (!batch.length) return;
@@ -1771,11 +2274,13 @@
         if (map.has(c.id)) c.translated = map.get(c.id);
       }
       renderCurrentCue();
+    } catch {
+      // Ignore transient errors (e.g. "Extension context invalidated" after reload/update)
     } finally {
       translating = false;
-      if (active && !liveMode) {
-        const more = cues.some((c) => c.end >= video.currentTime - 1 && c.start <= video.currentTime + 45 && !c.translated);
-        if (more) setTimeout(pumpLookAhead, 80);
+      if (active && !liveMode && isContextAlive()) {
+        const more = cues.some((c) => c.end >= video.currentTime - 0.5 && c.start <= video.currentTime + 60 && !c.translated);
+        if (more) setTimeout(pumpLookAhead, 15);
       }
     }
   }
@@ -1911,7 +2416,7 @@
     if (!active || !whisperActive || !text) return;
     if (!engine) {
       const src = settings.sourceLang === "auto" ? "en" : settings.sourceLang;
-      engine = await createEngine(src, settings.targetLang, meta, settings.tone, settings.preferredEngine);
+      engine = await createEngine(src, settings.targetLang, meta, settings.tone, settings.preferredEngine, true);
     }
     if (currentRenderedSrc && text !== currentRenderedSrc && settings.studyMode && settings.autoPause && video && !video.paused) {
       video.pause();
@@ -1919,26 +2424,36 @@
     }
     liveTimeline.push({ start: Math.max(0, Number(video?.currentTime || 0)), text });
     if (liveTimeline.length > 30) liveTimeline.shift();
-    ui.subOverlay.classList.add("is-visible");
-    setSourceText(text);
     if (liveCache.has(text)) {
-      ui.subTr.textContent = liveCache.get(text);
+      const cached = liveCache.get(text);
+      ui.subOverlay.classList.add("is-visible");
+      setSourceText(text);
+      ui.subTr.textContent = cached;
+      syncPipSubtitle(text, cached);
       return;
     }
     if (!engine) {
+      ui.subOverlay.classList.add("is-visible");
+      setSourceText(text);
       ui.subTr.textContent = text;
+      syncPipSubtitle(text, text);
       return;
     }
-    ui.subTr.textContent = "…";
+    // Keep previous subtitle visible while translating; swap atomically when ready (no "…" flash)
     const seq = ++liveTranslateSeq;
     const prevCtx = liveHistory.slice(-2).map((t) => ({ text: t }));
     const map = await engine.translateBatch([{ id: seq, text }], prevCtx);
-    const tr = map.get(seq) || "";
-    if (tr) {
+    const tr = map.get(seq) || text;
+    if (tr !== text) {
       liveCache.set(text, tr);
       liveHistory.push(text);
       if (liveHistory.length > 10) liveHistory.shift();
-      if (active) ui.subTr.textContent = tr;
+    }
+    if (active && whisperActive && seq === liveTranslateSeq) {
+      ui.subOverlay.classList.add("is-visible");
+      setSourceText(text);
+      ui.subTr.textContent = tr;
+      syncPipSubtitle(text, tr);
     }
   }
 
@@ -2019,7 +2534,18 @@
     video.addEventListener("seeked", onTimeUpdate);
     video.addEventListener("pause", syncPlayState);
     video.addEventListener("play", syncPlayState);
+    if (videoObserver) { videoObserver.disconnect(); videoObserver = null; }
+    videoInView = true;
+    if (typeof IntersectionObserver === "function") {
+      videoObserver = new IntersectionObserver((entries) => {
+        videoInView = Boolean(entries[0]?.isIntersecting);
+        syncFreeOverlayVisibility();
+      }, { threshold: 0.05 });
+      videoObserver.observe(video);
+    }
     mountShadowUi();
+    ensureShadowHostConnected();
+    renderUiState();
     return true;
   }
 
@@ -2029,29 +2555,64 @@
     const target = fs && fs !== video ? fs : player;
     ensurePositioned(target);
     if (shadowHost.parentElement !== target) target.appendChild(shadowHost);
+    renderUiState();
   });
 
-  // Watch for dynamically mounted videos & SPA lecture transitions
-  setInterval(() => {
-    if (!video || !video.isConnected) {
-      if (attachToVideo() && settings.autoDomains?.[hostName] && !active) {
-        startSubtitles();
+  // Watch for dynamically mounted videos, pre-roll ad -> main video handoffs, & SPA lecture transitions
+  const watcherTimer = setInterval(() => {
+    if (!isContextAlive()) {
+      clearInterval(watcherTimer);
+      return;
+    }
+    const vr = video?.isConnected ? video.getBoundingClientRect() : null;
+    const videoCollapsed = !vr || vr.width < 160 || vr.height < 90;
+    const candidate = video && !videoCollapsed ? findBestVideo() : null;
+    const switchedToPlaying = Boolean(candidate && candidate !== video && !candidate.paused && !candidate.ended);
+    if (!video || !video.isConnected || videoCollapsed || switchedToPlaying) {
+      const prevVideo = video;
+      if (attachToVideo()) {
+        if (active && video !== prevVideo) startSubtitles();
+        else if (!active && settings.autoDomains?.[hostName] && hasDetectableCaptions(video)) startSubtitles();
       }
       return;
+    }
+    if (shadowHost && !shadowHost.isConnected) {
+      ensureShadowHostConnected();
+      renderUiState();
     }
     const nextKey = getMediaKey(video);
     if (nextKey && nextKey !== activeMediaKey) {
       activeMediaKey = nextKey;
+      ensureShadowHostConnected();
       if (active) startSubtitles();
       else renderUiState();
     }
   }, 1400);
 
+  const isTopFrame = window === window.top;
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === "SUB_PROBE") {
       attachToVideo();
+      const hasVideo = Boolean(video && video.isConnected);
+      if (!hasVideo) {
+        // Avoid racing ahead of an embedded video <iframe> when all_frames: true
+        if (!isTopFrame) return false;
+        if (document.querySelector("iframe")) {
+          setTimeout(() => {
+            sendResponse({
+              hasVideo: Boolean(video && video.isConnected),
+              hasCC: hasDetectableCaptions(video),
+              active,
+              whisperActive,
+              engineName: engine?.name || "",
+            });
+          }, 80);
+          return true;
+        }
+      }
       sendResponse({
-        hasVideo: Boolean(video && video.isConnected),
+        hasVideo,
         hasCC: hasDetectableCaptions(video),
         active,
         whisperActive,
@@ -2061,6 +2622,7 @@
     }
     if (msg?.type === "SUB_WHISPER_STARTED") {
       attachToVideo();
+      if (!(video && video.isConnected) && (!isTopFrame || document.querySelector("iframe"))) return false;
       active = true;
       whisperActive = true;
       promptOpen = false;
@@ -2076,10 +2638,22 @@
       return false;
     }
     if (msg?.type === "AI_PROGRESS" && ui.hudEngine && active) {
-      ui.hudEngine.textContent = `${msg.status || "Loading…"} ${msg.pct}%`;
+      if (whisperActive && msg.model !== "whisper") return false;
+      if (msg.pct >= 100) {
+        if (whisperActive) {
+          ui.hudEngine.textContent = "Whisper · Live";
+        } else if (engine) {
+          const src = settings.sourceLang === "auto" ? detectedSourceLang : settings.sourceLang;
+          ui.hudEngine.textContent = cues.length > 0 ? `${engine.name} (${src}→${settings.targetLang})` : `${engine.name} · Live`;
+        }
+      } else {
+        ui.hudEngine.textContent = `${msg.status || "Loading…"} ${msg.pct}%`;
+      }
       return false;
     }
     if (msg?.type === "SUB_TOGGLE") {
+      attachToVideo();
+      if (!(video && video.isConnected) && (!isTopFrame || document.querySelector("iframe"))) return false;
       if (active) {
         stopSubtitles();
         sendResponse({ active: false });
@@ -2090,11 +2664,13 @@
     }
     if (msg?.type === "SUB_START_PICKER") {
       attachToVideo();
+      if (!(video && video.isConnected) && (!isTopFrame || document.querySelector("iframe"))) return false;
       startSubtitlePicker();
       sendResponse({ ok: true });
       return true;
     }
     if (msg?.type === "SUB_GET_TRANSCRIPT") {
+      if (!(video && video.isConnected) && !cues.length && (!isTopFrame || document.querySelector("iframe"))) return false;
       sendResponse({
         title: meta.title || document.title,
         domain: hostName,
@@ -2122,14 +2698,14 @@
     settings = { ...settings, ...stored };
     if (!settings.targetLang) {
       const uiLang = (chrome.i18n?.getUILanguage?.() || navigator.language || "en").split("-")[0].toLowerCase();
-      settings.targetLang = uiLang !== "en" ? uiLang : "vi";
+      settings.targetLang = LANG_NAMES[uiLang] ? uiLang : "en";
     }
     if (attachToVideo()) {
       // Pre-warm cached Hunyuan-MT into GPU silently on video pages so subtitles start with 0ms wait
       if (settings.preferredEngine === "qwen" && settings.hymtDownloaded) {
         safeSendMessage({ type: "BG_LOAD_QWEN" });
       }
-      if (settings.autoDomains?.[hostName]) {
+      if (settings.autoDomains?.[hostName] && hasDetectableCaptions(video)) {
         startSubtitles();
       }
     }

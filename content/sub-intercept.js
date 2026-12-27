@@ -6,7 +6,7 @@
   if (window.__subEverythingInterceptLoaded) return;
   window.__subEverythingInterceptLoaded = true;
 
-  const SUB_URL_RE = /(?:\/api\/timedtext\b|\.(?:vtt|srt|ttml|dfxp)(?:[?#]|$)|nflxvideo\.net\/\?o=)/i;
+  const SUB_URL_RE = /(?:\/api\/timedtext\b|\.(?:vtt|srt|ttml|dfxp)(?:[?#]|$)|nflxvideo\.net\/\?o=|\/bfs\/subtitle\/)/i;
   const NON_SUB_URL_RE = /(?:thumb(?:nail)?s?[-_]?sprites?|storyboard|preview[-_]?sprites?|chapters?)\.(?:vtt|srt)(?:[?#]|$)/i;
   const SUB_CT_RE = /(?:text\/vtt|application\/ttml|application\/x-subrip)/i;
 
@@ -71,4 +71,18 @@
     } catch { /* ignore */ }
     return origSend.apply(this, args);
   };
+
+  // 3. Synchronous YouTube caption-track probe for isolated content script (detects no-CC videos for Whisper)
+  window.addEventListener("__sub_everything_yt_probe_req__", () => {
+    try {
+      const mp = document.getElementById("movie_player");
+      const pr = mp?.getPlayerResponse?.() || window.ytInitialPlayerResponse;
+      const videoId = pr?.videoDetails?.videoId || "";
+      const tracks = pr?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+      const hasTracks = pr ? (Array.isArray(tracks) && tracks.length > 0) : null;
+      window.dispatchEvent(new CustomEvent("__sub_everything_yt_probe_res__", {
+        detail: { videoId, hasTracks },
+      }));
+    } catch { /* ignore */ }
+  });
 })();

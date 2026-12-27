@@ -1,11 +1,11 @@
 # Sub Everything
 
-Free, 100% local bilingual subtitle Chrome Extension (Manifest V3) for **YouTube**, **Udemy**, **Coursera**, and any **HTML5 `<video>`** page.
+Free, 100% local bilingual subtitle Chrome Extension (Manifest V3) — **officially verified on YouTube, Udemy, and Coursera**, with best-effort experimental support for other HTML5 `<video>` sites.
 
-- **Zero API key, zero server cost:** Powered by Chrome Built-in AI (`Translator` API as instant default, `Gemini Nano` automatically recommended when supported, `Qwen WebGPU` optional in v1.5).
+- **Zero API key, zero server cost:** Powered by Chrome Built-in AI (`Translator` API as instant default, `Gemini Nano` automatically recommended when supported, and optional `Hunyuan-MT 1.8B` WebGPU/WASM + `Whisper` speech-to-text).
 - **Invisible on non-video pages:** Injects 0 DOM nodes when a page has no visible `<video>`.
 - **Shadow DOM isolated:** Site CSS never breaks subtitle typography or layout; works in fullscreen and drags vertically.
-- **Global-ready i18n:** Default English UI (`_locales/en`) + Vietnamese (`_locales/vi`), supporting 15 top target languages.
+- **Global-ready i18n:** Default English UI (`_locales/en`) + Vietnamese (`_locales/vi`), supporting 20 target languages.
 
 ## Build & Load Unpacked in Chrome
 
@@ -34,5 +34,5 @@ npm run pack:zip          # build + pass all 8 regression tests + zip release
 ## Roadmap
 
 - **v1.0:** Universal HTML5 `textTracks` (HLS/DASH segmented VTT) + YouTube/Udemy/Coursera adapters + Chrome `Translator` & `Gemini Nano` + Shadow DOM HUD + per-site auto-enable & dismiss + saved notes copy.
-- **v1.5:** Optional **Qwen WebGPU** (~520 MB) & **Whisper Local Audio** (~70 MB) via MV3 Offscreen Document for browsers/videos without CC tracks.
+- **v1.5:** Optional **Hunyuan-MT 1.8B** (~1.1 GB) & **Whisper Local Audio** (~70 MB) via MV3 Offscreen Document for browsers/videos without CC tracks.
 - **v2.0 (Optional Lifetime Pro $5–$9):** Markdown/Obsidian/Anki export, Custom Glossary, A-B Shadowing Loop, and BYOK (Ollama / Cloud API).

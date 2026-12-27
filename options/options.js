@@ -15,7 +15,9 @@ async function render() {
   for (const domain of autoKeys) {
     const li = document.createElement("li");
     li.className = "opt-row";
-    li.innerHTML = `<span>${domain}</span>`;
+    const span = document.createElement("span");
+    span.textContent = domain;
+    li.appendChild(span);
     const btn = document.createElement("button");
     btn.className = "link-btn";
     btn.type = "button";
@@ -36,7 +38,9 @@ async function render() {
   for (const domain of hiddenKeys) {
     const li = document.createElement("li");
     li.className = "opt-row";
-    li.innerHTML = `<span>${domain}</span>`;
+    const span = document.createElement("span");
+    span.textContent = domain;
+    li.appendChild(span);
     const btn = document.createElement("button");
     btn.className = "link-btn";
     btn.type = "button";
@@ -58,7 +62,12 @@ async function render() {
     const li = document.createElement("li");
     li.className = "opt-row";
     const info = document.createElement("span");
-    info.innerHTML = `<strong>${domain}</strong> <code class="opt-kbd">${customSelectors[domain]}</code>`;
+    const strong = document.createElement("strong");
+    strong.textContent = domain;
+    const code = document.createElement("code");
+    code.className = "opt-kbd";
+    code.textContent = customSelectors[domain];
+    info.append(strong, document.createTextNode(" "), code);
     const btn = document.createElement("button");
     btn.className = "link-btn";
     btn.type = "button";

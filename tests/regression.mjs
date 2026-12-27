@@ -443,6 +443,19 @@ async function main() {
       offPage.on("pageerror", (e) => offErrors.push(e.message));
       await offPage.goto(`chrome-extension://${extensionId}/offscreen/offscreen.html`, { waitUntil: "networkidle" });
       await offPage.waitForTimeout(300);
+      const workletRes = await offPage.evaluate(async () => {
+        try {
+          const ac = new AudioContext();
+          await ac.audioWorklet.addModule(chrome.runtime.getURL("offscreen/pcm-worklet.js"));
+          const node = new AudioWorkletNode(ac, "pcm-capture-processor", { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1 });
+          node.port.close();
+          await ac.close();
+          return { ok: true };
+        } catch (e) {
+          return { ok: false, error: String(e?.message || e) };
+        }
+      });
+      assert.equal(workletRes.ok, true, `Offscreen AudioWorkletNode failed: ${workletRes.error}`);
       assert.deepEqual(offErrors, [], `Offscreen CSP/bundle errors: ${offErrors.join("; ")}`);
       await offPage.close();
     }, results);
@@ -1173,6 +1186,177 @@ async function main() {
       assert.equal(res.tr1, "[VI] All code is slop until tested.");
       assert.equal(res.preTranslatedCue2, "[VI] Second look-ahead sentence.", "Cue 2 should be pre-translated 45s ahead!");
       assert.equal(res.ttmlCaptured, true, "TTML subtitle response should be intercepted");
+      await page.close();
+    }, results);
+
+    await runTest("17. v1.0.2 HUD Collapse, Float on Page, YouTube SPA Re-attach & Drag Lock", async () => {
+      const page = await context.newPage();
+      await page.goto(`${baseUrl}/video-vtt`, { waitUntil: "networkidle" });
+      await page.waitForTimeout(150);
+
+      await page.evaluate(() => {
+        document.querySelectorAll("[data-sub-everything-host], [data-sub-everything-free-overlay]").forEach((el) => el.remove());
+        delete window.__subEverythingLoaded;
+        const video = document.getElementById("v");
+        let fakeTime = 1.0;
+        Object.defineProperty(video, "currentTime", { get: () => fakeTime, set: (v) => { fakeTime = Number(v); }, configurable: true });
+        const store = { targetLang: "vi", tone: "natural", display: "dual", size: "md", preferredEngine: "translator", autoDomains: {}, hiddenDomains: {}, savedNotes: [] };
+        window.__t17Store = store;
+        window.chrome = {
+          storage: { local: { async get() { return { ...store }; }, async set(x) { Object.assign(store, x); } } },
+          runtime: { onMessage: { addListener() {} }, sendMessage: async () => ({ ok: true }) },
+          i18n: { getUILanguage: () => "vi" },
+        };
+        self.Translator = {
+          async availability() { return "available"; },
+          async create() { return { async translate(t) { return "[VI] " + t; }, destroy() {} }; },
+        };
+      });
+      await page.addScriptTag({ path: path.join(EXT_DIR, "content", "sub-everything.js") });
+      await page.waitForTimeout(200);
+
+      const res = await page.evaluate(async () => {
+        const host = document.querySelector("[data-sub-everything-host]");
+        const sr = host.shadowRoot;
+        sr.getElementById("fab").click();
+        sr.getElementById("prompt-cta").click();
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline && !sr.getElementById("sub-tr").textContent.includes("[VI]")) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+
+        // 1. Collapse & expand HUD
+        sr.getElementById("hud-collapse").click();
+        await new Promise((r) => setTimeout(r, 40));
+        const collapsed = sr.getElementById("hud").classList.contains("is-collapsed");
+        sr.getElementById("hud-collapse").click();
+        await new Promise((r) => setTimeout(r, 40));
+        const expanded = !sr.getElementById("hud").classList.contains("is-collapsed");
+
+        // 2. Float on page -> moves sub-overlay to viewport free host
+        sr.getElementById("hud-float").click();
+        sr.getElementById("hud-float-page").click();
+        await new Promise((r) => setTimeout(r, 60));
+        const freeHost = document.querySelector("[data-sub-everything-free-overlay]");
+        const inFreeHost = Boolean(freeHost?.shadowRoot?.getElementById("sub-overlay"));
+        const dockLabel = sr.getElementById("hud-float-page").textContent;
+
+        // 3. Simulate YouTube SPA removing shadowHost while <video> remains connected, then Dock back to video
+        host.remove();
+        const hostRemoved = !host.isConnected;
+        sr.getElementById("hud-float-page").click();
+        await new Promise((r) => setTimeout(r, 60));
+        const hostReattached = Boolean(document.querySelector("[data-sub-everything-host]")?.isConnected);
+        const subBackInHost = Boolean(sr.getElementById("sub-overlay"));
+        const subStillVisible = Boolean(sr.getElementById("sub-overlay")?.classList.contains("is-visible"));
+
+        // 4. Drag lock when Float on page is OFF: dragging far below player must NOT detach overlayFree
+        const sub = sr.getElementById("sub-overlay");
+        const rect = sub.getBoundingClientRect();
+        sub.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerId: 1, clientX: rect.left + 10, clientY: rect.top + 10 }));
+        sub.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, button: 0, pointerId: 1, clientX: rect.left + 10, clientY: window.innerHeight + 300 }));
+        sub.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerId: 1, clientX: rect.left + 10, clientY: window.innerHeight + 300 }));
+        await new Promise((r) => setTimeout(r, 40));
+        const stayedLocked = window.__t17Store.overlayFree === false && Boolean(sr.getElementById("sub-overlay"));
+
+        return { collapsed, expanded, inFreeHost, dockLabel, hostRemoved, hostReattached, subBackInHost, subStillVisible, stayedLocked };
+      });
+
+      assert.equal(res.collapsed, true, "HUD should collapse when clicking collapse button");
+      assert.equal(res.expanded, true, "HUD should expand when clicking collapsed icon");
+      assert.equal(res.inFreeHost, true, "Float on page should move #sub-overlay to viewport free host");
+      assert.equal(res.dockLabel, "Dock back to video");
+      assert.equal(res.hostRemoved, true, "Precondition: shadowHost detached");
+      assert.equal(res.hostReattached, true, "Dock back to video must re-attach detached shadowHost");
+      assert.equal(res.subBackInHost, true, "#sub-overlay should be back inside video shadowHost");
+      assert.equal(res.subStillVisible, true, "#sub-overlay should remain visible after docking back");
+      assert.equal(res.stayedLocked, true, "Dragging with Float on page OFF must stay locked inside video");
+      await page.close();
+    }, results);
+
+    await runTest("18. v1.0.2 Whisper Live Flow, Scoped Interceptor & 20-Language Popup", async () => {
+      const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8"));
+      const hookEntry = manifest.content_scripts?.find((c) => c.js?.includes("content/sub-intercept.js"));
+      assert.ok(!hookEntry.matches.includes("<all_urls>"), "sub-intercept.js must not run on <all_urls>");
+      assert.ok(hookEntry.matches.includes("https://*.youtube.com/*"), "sub-intercept.js must include YouTube");
+      assert.ok(hookEntry.matches.includes("https://*.udemy.com/*"), "sub-intercept.js must include Udemy");
+
+      // Verify Whisper live message flow on a no-CC video page
+      const page = await context.newPage();
+      await page.goto(`${baseUrl}/video-live-dom`, { waitUntil: "networkidle" });
+      await page.waitForTimeout(150);
+
+      await page.evaluate(() => {
+        document.querySelectorAll("[data-sub-everything-host]").forEach((el) => el.remove());
+        delete window.__subEverythingLoaded;
+        const listeners = [];
+        window.__t18Listeners = listeners;
+        const store = { targetLang: "vi", tone: "natural", display: "dual", size: "md", preferredEngine: "translator", autoDomains: {}, hiddenDomains: {}, savedNotes: [] };
+        window.chrome = {
+          storage: { local: { async get() { return { ...store }; }, async set(x) { Object.assign(store, x); } } },
+          runtime: { onMessage: { addListener(fn) { listeners.push(fn); } }, sendMessage: async () => ({ ok: true }) },
+          i18n: { getUILanguage: () => "vi" },
+        };
+        self.Translator = {
+          async availability() { return "available"; },
+          async create() { return { async translate(t) { return "[VI] " + t; }, destroy() {} }; },
+        };
+      });
+      await page.addScriptTag({ path: path.join(EXT_DIR, "content", "sub-everything.js") });
+      await page.waitForTimeout(200);
+
+      const res = await page.evaluate(async () => {
+        const sr = document.querySelector("[data-sub-everything-host]")?.shadowRoot;
+        const fabDotVisible = sr.getElementById("fab-dot").classList.contains("is-visible");
+        const whisperHintVisible = sr.getElementById("prompt-whisper-hint").classList.contains("is-visible");
+        const probe = await new Promise((resolve) => {
+          for (const fn of window.__t18Listeners) fn({ type: "SUB_PROBE" }, {}, resolve);
+        });
+        await new Promise((resolve) => {
+          for (const fn of window.__t18Listeners) fn({ type: "SUB_WHISPER_STARTED" }, {}, resolve);
+        });
+        const engineText = sr.getElementById("hud-engine").textContent;
+        for (const fn of window.__t18Listeners) {
+          fn({ type: "SUB_WHISPER_LINE", text: "Welcome to the live Whisper test." }, {}, () => {});
+        }
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline && !sr.getElementById("sub-tr").textContent.includes("[VI]")) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        // Regression guard: video timeupdate must NOT hide Whisper subtitles when cues[] is empty
+        const v = document.querySelector("video");
+        v.dispatchEvent(new Event("timeupdate"));
+        await new Promise((r) => setTimeout(r, 40));
+        return {
+          fabDotVisible,
+          whisperHintVisible,
+          hasVideo: probe?.hasVideo,
+          hasCC: probe?.hasCC,
+          engineText,
+          visible: sr.getElementById("sub-overlay").classList.contains("is-visible"),
+          src: sr.getElementById("sub-src").textContent,
+          tr: sr.getElementById("sub-tr").textContent,
+        };
+      });
+
+      assert.equal(res.fabDotVisible, true, "No-CC video should show mic badge on FAB");
+      assert.equal(res.whisperHintVisible, true, "No-CC video prompt should highlight Whisper toolbar hint");
+      assert.equal(res.hasVideo, true, "Probe should detect video");
+      assert.equal(res.hasCC, false, "Probe should report no CC on video-live-dom");
+      assert.equal(res.engineText, "Whisper · Live");
+      assert.equal(res.visible, true, "Whisper line should show subtitle overlay");
+      assert.equal(res.src, "Welcome to the live Whisper test.");
+      assert.equal(res.tr, "[VI] Welcome to the live Whisper test.");
+
+      // Verify Popup supports all 20 target languages (including newly added it/nl/pl/uk/sv)
+      const popPage = await context.newPage();
+      await popPage.goto(`chrome-extension://${extensionId}/popup/popup.html`);
+      const langValues = await popPage.locator("#select-target option").evaluateAll((opts) => opts.map((o) => o.value));
+      assert.equal(langValues.length, 20, `Expected 20 target languages, got ${langValues.length}`);
+      for (const code of ["it", "nl", "pl", "uk", "sv"]) {
+        assert.ok(langValues.includes(code), `Missing language option: ${code}`);
+      }
+      await popPage.close();
       await page.close();
     }, results);
   } finally {

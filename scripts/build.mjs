@@ -31,10 +31,12 @@ for (const dir of ["icons", "_locales", "popup", "options", "content"]) {
   copyDir(path.join(ROOT, dir), path.join(DIST, dir));
 }
 fs.mkdirSync(path.join(DIST, "offscreen"), { recursive: true });
-fs.copyFileSync(
-  path.join(ROOT, "offscreen", "offscreen.html"),
-  path.join(DIST, "offscreen", "offscreen.html"),
-);
+for (const f of ["offscreen.html", "pcm-worklet.js"]) {
+  fs.copyFileSync(
+    path.join(ROOT, "offscreen", f),
+    path.join(DIST, "offscreen", f),
+  );
+}
 
 // 2. Bundle offscreen/offscreen.js (includes @huggingface/transformers locally — MV3 CSP safe)
 await esbuild.build({
@@ -47,7 +49,7 @@ await esbuild.build({
   define: { "process.env.NODE_ENV": '"production"' },
 });
 
-// 3. Copy local onnxruntime-web WASM & MJS workers into dist/wasm/ (no CDN loading)
+// 3. Copy only the Chrome-used onnxruntime-web asyncify WASM & MJS worker into dist/wasm/ (no CDN loading)
 const wasmDest = path.join(DIST, "wasm");
 fs.mkdirSync(wasmDest, { recursive: true });
 const ortCandidates = [
@@ -58,7 +60,7 @@ let copiedWasm = 0;
 for (const dir of ortCandidates) {
   if (!fs.existsSync(dir)) continue;
   for (const f of fs.readdirSync(dir)) {
-    if (/^ort-wasm.*\.(wasm|mjs)$/.test(f)) {
+    if (/^ort-wasm-simd-threaded\.asyncify\.(wasm|mjs)$/.test(f)) {
       fs.copyFileSync(path.join(dir, f), path.join(wasmDest, f));
       copiedWasm++;
     }

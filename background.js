@@ -5,7 +5,7 @@ const OFFSCREEN_URL = "offscreen/offscreen.html";
 const FEEDBACK_FORM_URL = "https://docs.google.com/forms/d/11zUbkd9YrkcwxirejmaSBcM-cHTjfWzHST4ZCbbs-v8/viewform";
 
 function buildUninstallUrl() {
-  const version = chrome.runtime.getManifest?.().version || "1.0.1";
+  const version = chrome.runtime.getManifest?.().version || "1.0.2";
   const params = new URLSearchParams({
     usp: "pp_url",
     "entry.119033380": "I uninstalled Sub Everything",
@@ -31,7 +31,17 @@ const DEFAULT_SETTINGS = {
   whisperDownloaded: false,
   autoDomains: {},
   hiddenDomains: {},
+  hudCollapsed: false,
+  hudTopPx: 14,
+  hudRightPx: 14,
+  hudFree: false,
+  hudFreeTopPx: 14,
+  hudFreeRightPx: 14,
   overlayBottomPx: 64,
+  overlayLeftPct: 50,
+  overlayFree: false,
+  overlayFreeLeftPct: 50,
+  overlayFreeBottomPx: 28,
   studyMode: false,
   autoPause: false,
   customGlossary: [],
@@ -148,6 +158,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
         if (res?.ok) {
           await chrome.storage.local.set({ whisperDownloaded: true });
+          chrome.action.setBadgeText({ tabId, text: "" }).catch(() => {});
           chrome.tabs.sendMessage(tabId, { type: "SUB_WHISPER_STARTED" }).catch(() => {});
         }
         sendResponse(res);
@@ -170,6 +181,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       type: "SUB_WHISPER_LINE",
       text: msg.text,
     }).catch(() => {});
+    return false;
+  }
+
+  if (msg.type === "BG_TAB_CAPTION_STATE") {
+    const tabId = sender?.tab?.id;
+    if (tabId) {
+      if (msg.needsWhisper) {
+        chrome.action.setBadgeBackgroundColor({ tabId, color: "#d97757" }).catch(() => {});
+        chrome.action.setBadgeText({ tabId, text: "MIC" }).catch(() => {});
+      } else {
+        chrome.action.setBadgeText({ tabId, text: "" }).catch(() => {});
+      }
+    }
     return false;
   }
 

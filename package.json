@@ -1,9 +1,9 @@
 {
   "name": "sub-everything",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
-  "description": "Free 100% local bilingual subtitles for YouTube, Udemy, Coursera, and HTML5 video (Translator, Gemini Nano, Qwen WebGPU, Whisper).",
+  "description": "Free 100% local bilingual subtitles for YouTube, Udemy, Coursera, and HTML5 video (Translator, Gemini Nano, Hunyuan-MT 1.8B, Whisper).",
   "scripts": {
     "build": "node scripts/build.mjs",
     "audit": "npm run build && node scripts/audit.mjs",
@@ -11,8 +11,16 @@
     "test:regression": "npm run build && node tests/regression.mjs",
     "test:all": "npm run build && node scripts/audit.mjs && node tests/regression.mjs",
     "test:live": "npm run build && node tests/live-smoke.mjs",
+    "test:live:whisper": "npm run build && node tests/live-smoke.mjs --whisper",
+    "test:e2e:yt": "node tests/live-cdp.mjs --site youtube --mode transcript",
+    "test:e2e:yt:whisper": "node tests/live-cdp.mjs --site youtube --mode whisper",
+    "test:e2e:udemy": "node tests/live-cdp.mjs --site udemy --mode transcript",
+    "test:e2e:udemy:whisper": "node tests/live-cdp.mjs --site udemy --mode whisper",
+    "test:e2e:ted": "node tests/live-cdp.mjs --site ted --mode transcript",
+    "test:e2e:vimeo": "node tests/live-cdp.mjs --site vimeo --mode transcript",
+    "test:e2e:bilibili": "node tests/live-cdp.mjs --site bilibili --mode transcript",
     "test:headed": "npm run build && node tests/regression.mjs --headed",
-    "pack:zip": "npm run test:regression && rm -f sub-everything-v1.0.1.zip && (cd dist && zip -qr ../sub-everything-v1.0.1.zip .)"
+    "pack:zip": "npm run test:regression && rm -f sub-everything-v1.0.2.zip && (cd dist && zip -qr ../sub-everything-v1.0.2.zip .)"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.3.2"
