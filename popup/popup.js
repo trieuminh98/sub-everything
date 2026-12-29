@@ -6,20 +6,58 @@ const FEEDBACK_FORM_URL = "https://docs.google.com/forms/d/11zUbkd9YrkcwxirejmaS
 const CWS_REVIEW_URL = "https://chromewebstore.google.com/detail/sub-everything/kanofnleoggalgdpccajgmbjbljicmcn/reviews";
 const FEEDBACK_PROMPT_MIN_USES = 5;
 
-function buildFeedbackUrl(reason = "") {
-  const version = chrome.runtime.getManifest?.().version || "1.0.2";
+function buildFeedbackUrl(reason = "", errDetail = "") {
+  const version = chrome.runtime.getManifest?.().version || "1.1.0";
   const chromeMatch = navigator.userAgent.match(/Chrome\/([\d.]+)/);
   const chromeVer = chromeMatch ? chromeMatch[1] : "unknown";
   const engine = tabProbe.engineName || resolvedCommittedEngine();
-  const debugInfo = `v${version} | Chrome ${chromeVer} | engine=${engine} | lang=${settings.sourceLang}->${settings.targetLang} | video=${tabProbe.hasVideo} | cc=${tabProbe.hasCC} | active=${tabProbe.active}`;
+  const capsStr = `tr:${caps.translator ? 1 : 0},nano:${caps.nano ? 1 : 0},gpu:${caps.webgpu ? 1 : 0}`;
+  const errText = String(errDetail || aiError?.message || "").replace(/\s+/g, " ").trim().slice(0, 140);
+  const debugInfo = `v${version} | Chrome ${chromeVer} | engine=${engine} | lang=${settings.sourceLang}->${settings.targetLang} | caps=${capsStr} | video=${tabProbe.hasVideo} | cc=${tabProbe.hasCC} | active=${tabProbe.active}${errText ? ` | err=${errText}` : ""}`;
   const params = new URLSearchParams({ usp: "pp_url", "entry.311753473": debugInfo });
   if (domain) params.set("entry.252572354", domain);
-  const autoReason = reason || (tabProbe.hasVideo && !tabProbe.hasCC ? "Subtitles didn't show on a website" : "");
+  const autoReason = reason || errText || (tabProbe.hasVideo && !tabProbe.hasCC ? "Subtitles didn't show on a website" : "");
   if (autoReason) params.set("entry.119033380", autoReason);
   return `${FEEDBACK_FORM_URL}?${params.toString()}`;
 }
 
+let uiMessages = null;
+
+const SUPPORTED_UI_LOCALES = {
+  en: "en",
+  vi: "vi",
+  ja: "ja",
+  ko: "ko",
+  zh: "zh_CN",
+  zh_cn: "zh_CN",
+  es: "es",
+};
+
+function resolveUiLang(stored) {
+  const s = String(stored || "").trim().toLowerCase().replace("-", "_");
+  if (SUPPORTED_UI_LOCALES[s]) return SUPPORTED_UI_LOCALES[s];
+  const base = s.split("_")[0];
+  if (SUPPORTED_UI_LOCALES[base]) return SUPPORTED_UI_LOCALES[base];
+  const browser = (chrome.i18n?.getUILanguage?.() || navigator.language || "en").toLowerCase().replace("-", "_");
+  return SUPPORTED_UI_LOCALES[browser] || SUPPORTED_UI_LOCALES[browser.split("_")[0]] || "en";
+}
+
+async function loadUiLocale(lang) {
+  const target = resolveUiLang(lang);
+  document.documentElement.lang = target.replace("_", "-");
+  try {
+    const url = chrome.runtime?.getURL
+      ? chrome.runtime.getURL(`_locales/${target}/messages.json`)
+      : `../_locales/${target}/messages.json`;
+    const res = await fetch(url);
+    if (res.ok) uiMessages = await res.json();
+  } catch { /* fallback to chrome.i18n */ }
+  applyI18n();
+}
+
 function msg(key, fallback) {
+  const fromDict = uiMessages?.[key]?.message;
+  if (fromDict) return fromDict;
   try { return chrome.i18n?.getMessage(key) || fallback; } catch { return fallback; }
 }
 
@@ -39,6 +77,22 @@ function getDomain(url) {
   try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return ""; }
 }
 
+function withTimeout(promise, ms, fallbackValue) {
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((resolve) => { timer = setTimeout(() => resolve(fallbackValue), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+function isRestrictedUrl(url) {
+  if (!url) return true;
+  if (!/^https?:/i.test(url)) return true;
+  if (/^https?:\/\/(?:chromewebstore\.google\.com|chrome\.google\.com\/webstore)\b/i.test(url)) return true;
+  if (/\.pdf(?:[?#]|$)/i.test(url)) return true;
+  return false;
+}
+
 async function detectLocalCapabilities(sourceLang = "auto", targetLang = "en") {
   let translator = false;
   let nano = false;
@@ -49,15 +103,15 @@ async function detectLocalCapabilities(sourceLang = "auto", targetLang = "en") {
     : (tLang === "en" ? "es" : "en");
   try {
     if (typeof self.Translator !== "undefined" && sLang !== tLang) {
-      const a = await self.Translator.availability({ sourceLanguage: sLang, targetLanguage: tLang });
+      const a = await withTimeout(self.Translator.availability({ sourceLanguage: sLang, targetLanguage: tLang }), 5000, "unavailable");
       translator = a === "available" || a === "downloadable" || a === "downloading";
     }
   } catch { /* ignore */ }
   try {
     if (typeof self.LanguageModel !== "undefined") {
-      const a = await self.LanguageModel.availability({
+      const a = await withTimeout(self.LanguageModel.availability({
         expectedOutputs: [{ type: "text", languages: ["en"] }],
-      });
+      }), 5000, "unavailable");
       nano = a === "available" || a === "downloadable" || a === "downloading";
     }
   } catch { /* ignore */ }
@@ -66,10 +120,11 @@ async function detectLocalCapabilities(sourceLang = "auto", targetLang = "en") {
 
 let activeTab = null;
 let domain = "";
-let tabProbe = { hasVideo: false, hasCC: false, active: false, whisperActive: false, engineName: "", disconnected: false };
+let tabProbe = { hasVideo: false, hasCC: false, active: false, whisperActive: false, engineName: "", disconnected: false, restricted: false };
 let caps = { translator: true, nano: false, webgpu: false };
 let offscreenStatus = { qwenReady: false, whisperReady: false, whisperCapturingTab: null };
 let settings = {
+  uiLang: "",
   sourceLang: "auto",
   targetLang: defaultTargetLang(),
   tone: "natural",
@@ -80,6 +135,7 @@ let settings = {
   whisperDownloaded: false,
   studyMode: false,
   autoPause: false,
+  autoStartAll: false,
   autoDomains: {},
   hiddenDomains: {},
   savedNotes: [],
@@ -89,11 +145,73 @@ let settings = {
 let pendingEngine = null; // uncommitted dropdown selection (e.g. qwen before download)
 let downloading = null; // null | "qwen" | "whisper"
 let downloadPct = 0;
+let downloadStatus = "";
+let aiError = null; // null | { engine: string, message: string }
+let toggling = false;
+let liveEventReceived = false;
+let downloadWatchdog = null;
+
+function stopDownloadWatchdog() {
+  if (downloadWatchdog) {
+    clearInterval(downloadWatchdog);
+    downloadWatchdog = null;
+  }
+}
+
+function startDownloadWatchdog() {
+  stopDownloadWatchdog();
+  let whisperReadyGrace = 0;
+  downloadWatchdog = setInterval(async () => {
+    if (!downloading) {
+      stopDownloadWatchdog();
+      return;
+    }
+    const target = downloading;
+    const st = await chrome.runtime.sendMessage({ type: "BG_OFFSCREEN_STATUS" }).catch(() => null);
+    if (!downloading || downloading !== target) return;
+    if (!st) return;
+    offscreenStatus = st;
+    const eng = st[target];
+    if (target === "qwen" && st.qwenReady) {
+      downloading = null;
+      stopDownloadWatchdog();
+      settings.hymtDownloaded = true;
+      if (pendingEngine === "qwen") {
+        pendingEngine = null;
+        persistSettings({ preferredEngine: "qwen", hymtDownloaded: true }).catch(() => {});
+      }
+      render();
+      return;
+    }
+    if (target === "whisper" && st.whisperReady && st.whisperCapturingTab === activeTab?.id) {
+      downloading = null;
+      stopDownloadWatchdog();
+      settings.whisperDownloaded = true;
+      tabProbe.active = true;
+      tabProbe.whisperActive = true;
+      render();
+      return;
+    }
+    // Allow 1 grace tick right after Whisper weights finish while tabCapture attaches
+    if (target === "whisper" && st.whisperReady && !eng?.loading && !eng?.lastError && whisperReadyGrace < 1) {
+      whisperReadyGrace += 1;
+      return;
+    }
+    if (!eng?.loading) {
+      downloading = null;
+      downloadStatus = "";
+      stopDownloadWatchdog();
+      aiError = { engine: target, message: eng?.lastError || "Download interrupted — click Retry." };
+      render();
+    }
+  }, 4000);
+}
 
 function resolvedCommittedEngine() {
   if (settings.preferredEngine === "qwen" && (offscreenStatus.qwenReady || settings.hymtDownloaded)) return "qwen";
   if (settings.preferredEngine === "nano" && caps.nano) return "nano";
   if (settings.preferredEngine === "translator") return "translator";
+  if (!caps.nano && !caps.translator && (offscreenStatus.qwenReady || settings.hymtDownloaded)) return "qwen";
   return caps.nano ? "nano" : "translator";
 }
 
@@ -122,6 +240,8 @@ function render() {
   domainName.textContent = domain || "this site";
   chkAuto.checked = Boolean(domain && settings.autoDomains?.[domain]);
   chkAuto.disabled = !domain;
+  const autoAllBar = document.getElementById("auto-all-bar");
+  if (autoAllBar) autoAllBar.style.display = settings.autoStartAll ? "flex" : "none";
   btnUnhide.style.display = domain && settings.hiddenDomains?.[domain] ? "inline" : "none";
   document.getElementById("btn-pick-sub").style.display = tabProbe.hasVideo ? "inline" : "none";
   const showTranscriptExport = Boolean(tabProbe.active && tabProbe.hasCC);
@@ -130,7 +250,15 @@ function render() {
 
   const isWhisperDownloading = downloading === "whisper";
 
-  if (tabProbe.disconnected) {
+  if (tabProbe.restricted) {
+    brandSite.textContent = domain || "Restricted page";
+    statusEl.textContent = "○ Blocked";
+    statusEl.classList.add("is-off");
+    toggleBtn.disabled = true;
+    toggleBtn.setAttribute("aria-pressed", "false");
+    toggleText.textContent = "Page doesn't allow extensions";
+    toggleKbd.textContent = "";
+  } else if (tabProbe.disconnected) {
     brandSite.textContent = domain || "this tab";
     statusEl.textContent = "○ Reload";
     statusEl.classList.add("is-off");
@@ -150,7 +278,7 @@ function render() {
     brandSite.textContent = domain ? `${domain} · ${msg("siteNoCC", "No CC track")}` : msg("siteNoCC", "No CC track");
     statusEl.textContent = `○ ${msg("statusNoCC", "No CC")}`;
     statusEl.classList.add("is-off");
-    toggleBtn.disabled = isWhisperDownloading;
+    toggleBtn.disabled = isWhisperDownloading || toggling;
     toggleBtn.setAttribute("aria-pressed", "false");
     toggleText.textContent = isWhisperDownloading
       ? `Loading Whisper… ${downloadPct}%`
@@ -161,10 +289,12 @@ function render() {
   } else {
     const detail = tabProbe.whisperActive ? "Whisper AI listening" : msg("siteReady", "Video & captions detected");
     brandSite.textContent = domain ? `${domain} · ${detail}` : detail;
-    toggleBtn.disabled = false;
+    toggleBtn.disabled = toggling;
     toggleBtn.setAttribute("aria-pressed", String(tabProbe.active));
-    toggleText.textContent = tabProbe.active ? msg("btnActive", "Subtitles active") : msg("btnEnable", "Enable subtitles");
-    toggleKbd.textContent = "Alt+S";
+    toggleText.textContent = toggling
+      ? (tabProbe.active ? "Stopping…" : "Starting…")
+      : (tabProbe.active ? msg("btnActive", "Subtitles active") : msg("btnEnable", "Enable subtitles"));
+    toggleKbd.textContent = toggling ? "" : "Alt+S";
     statusEl.textContent = tabProbe.active
       ? `● ${msg("statusActive", "Translating")}`
       : `○ ${msg("statusOff", "Off")}`;
@@ -179,6 +309,18 @@ function render() {
   document.querySelectorAll("[data-size]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.size === settings.size)));
   const chkStudy = document.getElementById("chk-study");
   if (chkStudy) chkStudy.checked = Boolean(settings.studyMode);
+
+  const moreSummary = document.getElementById("more-summary-text");
+  if (moreSummary) {
+    const sizeLabel = { sm: "S", md: "M", lg: "L" }[settings.size] || "M";
+    const parts = [
+      settings.tone === "terms" ? msg("toneTerms", "Keep Terms") : msg("toneNatural", "Natural"),
+      settings.display === "target" ? msg("displayTarget", "Target only") : msg("displayDual", "Bilingual"),
+      sizeLabel,
+    ];
+    if (settings.studyMode) parts.push("Study");
+    moreSummary.textContent = parts.join(", ");
+  }
 
   // Engine selector (committed vs pending)
   const select = document.getElementById("engine-select");
@@ -218,23 +360,49 @@ function render() {
   if (shown === "qwen" && !qwenReady) {
     const activeName = engineLabel(committed);
     rec.textContent = `${msg("engineTemp", "Using:")} ${activeName}`;
-    desc.textContent = `Download Hunyuan-MT 1.8B once (~1.1 GB) — dedicated local translation model. Video stays on ${activeName} until ready.`;
-    actionBtn.textContent = downloading === "qwen" ? `Downloading Hunyuan-MT… ${downloadPct}%` : "Download Hunyuan-MT (~1.1 GB)";
+    desc.textContent = `Download Hunyuan-MT 1.8B once (~1.1 GB). Video stays on ${activeName} until ready.`;
+    desc.style.display = "block";
+    actionBtn.textContent = downloading === "qwen"
+      ? `${downloadStatus || "Downloading Hunyuan-MT…"} ${downloadPct}%`
+      : "Download Hunyuan-MT (~1.1 GB)";
     actionBtn.disabled = downloading === "qwen";
     cancelBtn.textContent = `Keep ${activeName}`;
+    cancelBtn.disabled = downloading === "qwen";
     actions.style.display = "flex";
   } else if (shown === "qwen") {
-    rec.textContent = `${msg("engineRunning", "Active:")} Hunyuan-MT 1.8B`;
-    desc.textContent = "Dedicated 1.8B translation model cached offline in your browser.";
+    rec.textContent = downloading === "qwen"
+      ? `${downloadStatus || "Loading…"} ${downloadPct}%`
+      : `${msg("engineRunning", "Active:")} Hunyuan-MT 1.8B`;
+    desc.style.display = "none";
     actions.style.display = "none";
   } else if (shown === "nano") {
     rec.textContent = `${msg("engineRunning", "Active:")} Gemini Nano`;
-    desc.textContent = "On-device context-aware translation with technical term preservation.";
+    desc.style.display = "none";
+    actions.style.display = "none";
+  } else if (!caps.translator) {
+    rec.textContent = "Unavailable";
+    desc.textContent = "Chrome AI unavailable here. Pick Hunyuan-MT 1.8B above or click ? for setup.";
+    desc.style.display = "block";
     actions.style.display = "none";
   } else {
     rec.textContent = `${msg("engineRunning", "Active:")} Translator`;
-    desc.textContent = "Instant local Google Translator built into Chrome (0 MB download).";
+    desc.style.display = "none";
     actions.style.display = "none";
+  }
+
+  const errBox = document.getElementById("engine-error");
+  const errText = document.getElementById("engine-error-text");
+  const retryBtn = document.getElementById("engine-retry");
+  if (errBox && errText) {
+    errBox.style.display = aiError ? "flex" : "none";
+    if (aiError) {
+      errText.textContent = aiError.message;
+      if (retryBtn) {
+        const canRetryWhisper = Boolean(tabProbe.hasVideo && !tabProbe.disconnected && !tabProbe.restricted && !tabProbe.hasCC);
+        const hideRetry = aiError.engine === "transcript" || (aiError.engine === "whisper" && !canRetryWhisper);
+        retryBtn.style.display = hideRetry ? "none" : "inline-flex";
+      }
+    }
   }
 
   // Hide saved-notes bar completely when 0 saved lines (keeps Popup compact, 0 dead buttons)
@@ -255,28 +423,71 @@ function updateProgressUi() {
   const progress = document.getElementById("engine-progress");
   const fill = document.getElementById("engine-progress-fill");
   const actionBtn = document.getElementById("engine-action");
+  const toggleText = document.getElementById("btn-toggle-text");
   const select = document.getElementById("engine-select");
   const showProgress = downloading === "qwen" || downloading === "whisper";
   if (progress) progress.classList.toggle("is-visible", showProgress);
   if (fill) fill.style.transform = `scaleX(${downloadPct / 100})`;
   if (select) select.disabled = Boolean(downloading);
   if (actionBtn && downloading === "qwen") {
-    actionBtn.textContent = `Downloading Hunyuan-MT… ${downloadPct}%`;
+    actionBtn.textContent = `${downloadStatus || "Downloading Hunyuan-MT…"} ${downloadPct}%`;
     actionBtn.disabled = true;
+  }
+  if (toggleText && downloading === "whisper") {
+    toggleText.textContent = `${downloadStatus || "Loading Whisper…"} ${downloadPct}%`;
   }
 }
 
 chrome.runtime.onMessage.addListener((m) => {
   if (m?.type === "AI_PROGRESS" && m.engine) {
+    liveEventReceived = true;
     const wasDownloading = downloading;
-    downloading = m.pct >= 100 ? null : m.engine;
+    aiError = null;
     downloadPct = m.pct || 0;
+    downloadStatus = m.status || "";
+    if (m.pct >= 100) {
+      if (downloading === m.engine) {
+        downloading = null;
+        stopDownloadWatchdog();
+      }
+      if (m.engine === "qwen") {
+        offscreenStatus.qwenReady = true;
+        settings.hymtDownloaded = true;
+        if (pendingEngine === "qwen") {
+          pendingEngine = null;
+          persistSettings({ preferredEngine: "qwen", hymtDownloaded: true }).catch(() => {});
+        }
+      } else if (m.engine === "whisper") {
+        offscreenStatus.whisperReady = true;
+        settings.whisperDownloaded = true;
+        if (activeTab?.id) {
+          chrome.tabs.sendMessage(activeTab.id, { type: "SUB_PROBE" })
+            .then((res) => { if (res && typeof res === "object") { tabProbe = { ...res, disconnected: false, restricted: false }; render(); } })
+            .catch(() => {});
+        }
+      }
+      render();
+      return;
+    }
+    downloading = m.engine;
+    startDownloadWatchdog();
     // Update progress bar directly without mutating <select>/<option> while open (prevents macOS native dropdown freeze)
-    if (downloading && wasDownloading === downloading) {
+    if (wasDownloading === downloading) {
       updateProgressUi();
     } else {
       render();
     }
+    return;
+  }
+  if (m?.type === "AI_ERROR" && m.engine) {
+    liveEventReceived = true;
+    if (downloading === m.engine) {
+      downloading = null;
+      stopDownloadWatchdog();
+    }
+    downloadStatus = "";
+    aiError = { engine: m.engine, message: m.error || `${m.engine} failed to load` };
+    render();
   }
 });
 
@@ -285,6 +496,7 @@ async function init() {
   const stored = await chrome.storage.local.get(Object.keys(settings));
   settings = { ...settings, ...stored };
   if (!settings.targetLang) settings.targetLang = defaultTargetLang();
+  await loadUiLocale(resolveUiLang(settings.uiLang));
 
   const [c, offSt, tabs] = await Promise.all([
     detectLocalCapabilities(settings.sourceLang, settings.targetLang),
@@ -292,23 +504,46 @@ async function init() {
     chrome.tabs.query({ active: true, currentWindow: true }),
   ]);
   caps = c;
-  if (offSt) offscreenStatus = offSt;
   activeTab = tabs?.[0] || null;
   domain = getDomain(activeTab?.url || "");
 
-  if (activeTab?.id && activeTab?.url && /^https?:/i.test(activeTab.url)) {
-    try {
-      const res = await chrome.tabs.sendMessage(activeTab.id, { type: "SUB_PROBE" });
-      if (res && typeof res === "object") tabProbe = { ...res, disconnected: false };
-    } catch {
-      tabProbe = { hasVideo: false, hasCC: false, active: false, whisperActive: false, engineName: "", disconnected: true };
+  if (offSt && !liveEventReceived) {
+    offscreenStatus = offSt;
+    if (offSt.qwen?.loading) {
+      downloading = "qwen";
+      downloadPct = offSt.qwen.pct || 2;
+      downloadStatus = offSt.qwen.status || "Downloading Hunyuan-MT…";
+      if (!offSt.qwenReady && !settings.hymtDownloaded) pendingEngine = "qwen";
+      startDownloadWatchdog();
+    } else if (offSt.whisper?.loading) {
+      downloading = "whisper";
+      downloadPct = offSt.whisper.pct || 2;
+      downloadStatus = offSt.whisper.status || "Loading Whisper…";
+      startDownloadWatchdog();
+    } else if (offSt.qwen?.lastError && !offSt.qwenReady && !settings.hymtDownloaded) {
+      aiError = { engine: "qwen", message: offSt.qwen.lastError };
+    } else if (offSt.whisper?.lastError && !offSt.whisperReady) {
+      aiError = { engine: "whisper", message: offSt.whisper.lastError };
+    }
+  }
+
+  if (activeTab?.id && activeTab?.url) {
+    if (isRestrictedUrl(activeTab.url)) {
+      tabProbe = { hasVideo: false, hasCC: false, active: false, whisperActive: false, engineName: "", disconnected: false, restricted: true };
+    } else {
+      try {
+        const res = await chrome.tabs.sendMessage(activeTab.id, { type: "SUB_PROBE" });
+        if (res && typeof res === "object") tabProbe = { ...res, disconnected: false, restricted: false };
+      } catch {
+        tabProbe = { hasVideo: false, hasCC: false, active: false, whisperActive: false, engineName: "", disconnected: true, restricted: false };
+      }
     }
   }
   render();
 }
 
 document.getElementById("btn-toggle").addEventListener("click", async () => {
-  if (!activeTab?.id) return;
+  if (!activeTab?.id || toggling || tabProbe.restricted) return;
   if (tabProbe.disconnected) {
     await chrome.tabs.reload(activeTab.id);
     window.close();
@@ -318,29 +553,42 @@ document.getElementById("btn-toggle").addEventListener("click", async () => {
 
   // If no CC track & currently off -> start Whisper Local Audio capture (valid MV3 user gesture!)
   if (!tabProbe.hasCC && !tabProbe.active) {
+    aiError = null;
     downloading = "whisper";
-    downloadPct = 5;
+    downloadPct = 2;
+    downloadStatus = "Loading Whisper…";
+    startDownloadWatchdog();
     render();
     const res = await chrome.runtime.sendMessage({
       type: "BG_START_WHISPER",
       tabId: activeTab.id,
       sourceLang: settings.sourceLang,
-    }).catch((e) => ({ ok: false, error: e?.message }));
+    }).catch((e) => ({ ok: false, error: e?.message || String(e) }));
     downloading = null;
+    downloadStatus = "";
+    stopDownloadWatchdog();
     if (res?.ok) {
       settings.whisperDownloaded = true;
       offscreenStatus.whisperReady = true;
       tabProbe.active = true;
       tabProbe.whisperActive = true;
+    } else {
+      aiError = { engine: "whisper", message: res?.error || "Failed to start Whisper audio AI" };
     }
     render();
     return;
   }
 
+  toggling = true;
+  render();
   try {
     const res = await chrome.tabs.sendMessage(activeTab.id, { type: "SUB_TOGGLE" });
-    if (res && typeof res === "object") tabProbe = { ...tabProbe, ...res };
-  } catch { /* ignore */ }
+    if (res && typeof res === "object") tabProbe = { ...tabProbe, ...res, disconnected: false };
+  } catch {
+    tabProbe = { ...tabProbe, disconnected: true };
+  } finally {
+    toggling = false;
+  }
   render();
 });
 
@@ -399,28 +647,74 @@ document.getElementById("engine-select").addEventListener("change", async (e) =>
   render();
 });
 
-document.getElementById("engine-action").addEventListener("click", async () => {
+async function startQwenDownload() {
+  aiError = null;
   downloading = "qwen";
-  downloadPct = 5;
+  downloadPct = 2;
+  downloadStatus = "Loading Hunyuan-MT…";
+  startDownloadWatchdog();
   render();
-  const res = await chrome.runtime.sendMessage({ type: "BG_LOAD_QWEN" }).catch((e) => ({ ok: false, error: e?.message }));
-  downloading = null;
-  if (res?.ok) {
+  const res = await chrome.runtime.sendMessage({ type: "BG_LOAD_QWEN", async: true })
+    .catch((e) => ({ ok: false, error: e?.message || String(e) }));
+  if (!res?.ok) {
+    downloading = null;
+    downloadStatus = "";
+    stopDownloadWatchdog();
+    aiError = { engine: "qwen", message: res?.error || "Failed to start Hunyuan-MT download" };
+    render();
+    return;
+  }
+  if (res.qwenReady) {
+    downloading = null;
+    downloadStatus = "";
+    stopDownloadWatchdog();
     offscreenStatus.qwenReady = true;
     settings.hymtDownloaded = true;
     pendingEngine = null;
     await persistSettings({ preferredEngine: "qwen", hymtDownloaded: true });
+    render();
   }
+}
+
+document.getElementById("engine-action").addEventListener("click", startQwenDownload);
+
+document.getElementById("engine-retry").addEventListener("click", async () => {
+  const target = aiError?.engine;
+  if (target === "whisper") {
+    if (!tabProbe.hasVideo || tabProbe.disconnected || tabProbe.restricted || tabProbe.hasCC) return;
+    document.getElementById("btn-toggle").click();
+  } else {
+    await startQwenDownload();
+  }
+});
+
+document.getElementById("engine-report")?.addEventListener("click", () => {
+  const errMsg = aiError?.message || "Local AI error";
+  chrome.tabs.create({ url: buildFeedbackUrl(errMsg, errMsg) });
+});
+
+document.getElementById("engine-error-dismiss").addEventListener("click", () => {
+  aiError = null;
   render();
 });
 
 document.getElementById("engine-cancel").addEventListener("click", () => {
+  if (downloading === "qwen") return;
   pendingEngine = null;
   render();
 });
 
 document.getElementById("btn-settings").addEventListener("click", () => {
   chrome.runtime.openOptionsPage();
+});
+
+document.getElementById("btn-guide")?.addEventListener("click", () => {
+  chrome.tabs.create({ url: chrome.runtime.getURL("options/options.html#welcome") });
+});
+
+document.getElementById("btn-auto-all-off")?.addEventListener("click", async () => {
+  await persistSettings({ autoStartAll: false });
+  render();
 });
 
 document.getElementById("btn-unhide").addEventListener("click", async () => {
@@ -437,9 +731,13 @@ document.getElementById("btn-export").addEventListener("click", async () => {
   const md = notes
     .map((n) => `- **[${n.time || "00:00"}]** ${n.src}\n  - ${n.translated} *(${n.title || n.domain || ""})*`)
     .join("\n");
-  await navigator.clipboard.writeText(md);
   const btn = document.getElementById("btn-export");
-  btn.textContent = "Copied ✓";
+  try {
+    await navigator.clipboard.writeText(md);
+    btn.textContent = "Copied ✓";
+  } catch {
+    btn.textContent = "Copy failed";
+  }
   setTimeout(() => { btn.textContent = msg("notesExport", "Copy notes"); }, 1400);
 });
 
@@ -466,9 +764,20 @@ function downloadFile(filename, content, mime = "text/plain;charset=utf-8") {
 
 async function exportActiveTranscript(kind) {
   if (!activeTab?.id) return;
-  const data = await chrome.tabs.sendMessage(activeTab.id, { type: "SUB_GET_TRANSCRIPT" }).catch(() => null);
+  let data = null;
+  try {
+    data = await chrome.tabs.sendMessage(activeTab.id, { type: "SUB_GET_TRANSCRIPT" });
+  } catch {
+    tabProbe = { ...tabProbe, disconnected: true };
+    render();
+    return;
+  }
   const cues = Array.isArray(data?.cues) ? data.cues : [];
-  if (!cues.length) return;
+  if (!cues.length) {
+    aiError = { engine: "transcript", message: "No downloadable CC transcript on this video yet." };
+    render();
+    return;
+  }
   const slug = String(data.title || domain || "transcript").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48) || "transcript";
   if (kind === "srt") {
     const srt = cues
@@ -490,8 +799,13 @@ async function exportActiveTranscript(kind) {
 
 document.getElementById("btn-pick-sub").addEventListener("click", async () => {
   if (!activeTab?.id) return;
-  await chrome.tabs.sendMessage(activeTab.id, { type: "SUB_START_PICKER" }).catch(() => {});
-  window.close();
+  try {
+    await chrome.tabs.sendMessage(activeTab.id, { type: "SUB_START_PICKER" });
+    window.close();
+  } catch {
+    tabProbe = { ...tabProbe, disconnected: true };
+    render();
+  }
 });
 document.getElementById("btn-export-md").addEventListener("click", () => exportActiveTranscript("md"));
 document.getElementById("btn-export-srt").addEventListener("click", () => exportActiveTranscript("srt"));

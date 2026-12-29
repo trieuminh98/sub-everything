@@ -69,6 +69,7 @@
   const siteAdapter = SITE_ADAPTERS[siteKind] || null;
 
   let settings = {
+    uiLang: "",
     sourceLang: "auto",
     targetLang: "vi",
     tone: "natural",
@@ -76,6 +77,7 @@
     size: "md",
     preferredEngine: "auto",
     hymtDownloaded: false,
+    autoStartAll: false,
     autoDomains: {},
     hiddenDomains: {},
     hudCollapsed: false,
@@ -85,8 +87,11 @@
     hudFreeTopPx: 14,
     hudFreeRightPx: 14,
     overlayBottomPx: 64,
+    overlayBottomByDomain: {},
     overlayLeftPct: 50,
     overlayFree: false,
+    studyHintSeen: false,
+    skipLanguages: [],
     overlayFreeLeftPct: 50,
     overlayFreeBottomPx: 28,
     studyMode: false,
@@ -94,6 +99,7 @@
     customGlossary: [],
     customSelectors: {},
     savedNotes: [],
+    firstRunSeen: false,
   };
 
   let video = null;
@@ -108,6 +114,7 @@
 
   let active = false;
   let whisperActive = false;
+  let userPausedAutoInTab = false;
   let promptOpen = false;
   let cues = [];
   let cueSeenKeys = new Set();
@@ -139,18 +146,28 @@
   // UI refs inside Shadow DOM
   let ui = {};
 
+  const initialRuntimeId = (() => { try { return chrome?.runtime?.id || null; } catch { return null; } })();
+  function isContextAlive() {
+    if (!initialRuntimeId) return true;
+    try { return Boolean(chrome?.runtime?.id); } catch { return false; }
+  }
+
+  function safeStorageGet(keys) {
+    if (!isContextAlive()) return Promise.resolve({});
+    try {
+      return chrome.storage?.local?.get(keys)?.catch?.(() => ({})) || Promise.resolve({});
+    } catch {
+      return Promise.resolve({});
+    }
+  }
+
   function safeStorageSet(patch) {
+    if (!isContextAlive()) return Promise.resolve();
     try {
       return chrome.storage?.local?.set(patch)?.catch?.(() => {}) || Promise.resolve();
     } catch {
       return Promise.resolve();
     }
-  }
-
-  const initialRuntimeId = (() => { try { return chrome?.runtime?.id || null; } catch { return null; } })();
-  function isContextAlive() {
-    if (!initialRuntimeId) return true;
-    try { return Boolean(chrome?.runtime?.id); } catch { return false; }
   }
 
   function safeSendMessage(msg) {
@@ -414,15 +431,17 @@
 
     // Upgrade active Live DOM session immediately to full look-ahead cue mode (0ms pre-translation!)
     if (active && liveMode && !whisperActive) {
+      const prevLang = detectedSourceLang;
       stopLiveObserver();
       cues = parsed.cues.map((c) => ({ ...c, translated: "" }));
       detectedSourceLang = parsed.lang || detectedSourceLang;
-      const src = settings.sourceLang === "auto" ? detectedSourceLang : settings.sourceLang;
-      if (ui.hudEngine && engine) {
-        ui.hudEngine.textContent = `${engine.name} (${src}→${settings.targetLang})`;
+      if (settings.sourceLang === "auto" && parsed.lang && parsed.lang !== prevLang) {
+        rebuildEngineAndRetranslate();
+      } else {
+        if (engine) setHudStatus("ready", readyHudLabel());
+        renderCurrentCue();
+        pumpLookAhead();
       }
-      renderCurrentCue();
-      pumpLookAhead();
     } else if (!active && ui.fabWrap) {
       renderUiState();
     }
@@ -705,13 +724,15 @@
 
   function unmaskGlossaryTerms(translated, tokens) {
     if (!translated || !tokens?.length) return translated;
-    return translated.replace(/\bSETERM\s*(\d+)\s*X\b/gi, (full, num) => {
+    // Chrome Translator occasionally drops the 'M' or lowercases placeholders (e.g. SETERM0X -> seter0x)
+    return translated.replace(/\bSETER[MN]?\s*(\d+)\s*X\b/gi, (full, num) => {
       const orig = tokens[Number(num)];
       return orig !== undefined ? orig : full;
     });
   }
 
   const translatorPrewarmCache = new Map(); // "en->vi" -> Promise<Translator|null>
+  const translatorPrewarmErrors = new Map(); // "en->vi" -> Error
 
   // Kick off Translator.create() synchronously during a user click so Chrome allows
   // downloading "downloadable" language packs (which require an active user gesture).
@@ -722,14 +743,184 @@
     if (!sLang || !tLang || sLang === tLang) return null;
     const key = `${sLang}->${tLang}`;
     if (translatorPrewarmCache.has(key)) return translatorPrewarmCache.get(key);
+    translatorPrewarmErrors.delete(key);
+    let settled = false;
     const p = Promise.resolve()
-      .then(() => self.Translator.create({ sourceLanguage: sLang, targetLanguage: tLang }))
-      .catch(() => {
+      .then(() => self.Translator.create({
+        sourceLanguage: sLang,
+        targetLanguage: tLang,
+        monitor(m) {
+          m?.addEventListener?.("downloadprogress", (ev) => {
+            if (settled || !active || !ui.hudEngine || hudStatusKind !== "loading") return;
+            const ratio = typeof ev?.loaded === "number" ? (ev.total ? ev.loaded / ev.total : ev.loaded) : 0;
+            if (ratio <= 0 || ratio >= 1) return;
+            const pct = Math.max(1, Math.min(99, Math.round(ratio * 100)));
+            setHudStatus("loading", `Downloading Translator… ${pct}%`);
+          });
+        },
+      }))
+      .then((res) => {
+        settled = true;
+        return res;
+      })
+      .catch((err) => {
+        settled = true;
         translatorPrewarmCache.delete(key);
+        translatorPrewarmErrors.set(key, err);
         return null;
       });
     translatorPrewarmCache.set(key, p);
     return p;
+  }
+
+  const BUILTIN_AI_STALL_MS = 20000;
+  let lastEngineError = null; // { code, message, canRetry, canSwitchQwen }
+  let hudStatusKind = "idle"; // "idle" | "loading" | "ready" | "error"
+  let consecutiveTranslateErrors = 0;
+  let autoHealCount = 0;
+  let autoHealInFlight = null;
+  let sessionSeq = 0;
+  let whisperEngineInit = null;
+  let whisperEngineFailed = false;
+  let liveNoCaptionTimer = null;
+
+  function classifyBuiltinAiError(err, engineLabel) {
+    const msg = String(err?.message || err || "").replace(/\s+/g, " ").trim();
+    const name = String(err?.name || "");
+    if (err?.code === "AI_TIMEOUT" || /timed out|stalled/i.test(msg)) {
+      return { code: "DOWNLOAD_TIMEOUT", message: `${engineLabel} timed out · Click Retry`, canRetry: true, canSwitchQwen: true };
+    }
+    if (name === "NotAllowedError" || /user activation|user gesture/i.test(msg)) {
+      return { code: "GESTURE_REQUIRED", message: `Click Retry to download ${engineLabel}`, canRetry: true, canSwitchQwen: false };
+    }
+    if (name === "NotSupportedError" || /not supported|unsupported/i.test(msg)) {
+      return { code: "UNSUPPORTED_PAIR", message: `${engineLabel}: language pair unsupported`, canRetry: true, canSwitchQwen: true };
+    }
+    const short = msg ? msg.slice(0, 48) : `${engineLabel} failed`;
+    return { code: "LOAD_FAILED", message: `${engineLabel}: ${short}`, canRetry: true, canSwitchQwen: true };
+  }
+
+  function createWithProgressTimeout(factory, { label, timeoutMs = BUILTIN_AI_STALL_MS, onProgress }) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      const arm = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          const e = new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`);
+          e.code = "AI_TIMEOUT";
+          reject(e);
+        }, timeoutMs);
+      };
+      arm();
+      const monitor = (m) => {
+        m?.addEventListener?.("downloadprogress", (ev) => {
+          if (settled) return;
+          arm();
+          const ratio = typeof ev?.loaded === "number" ? (ev.total ? ev.loaded / ev.total : ev.loaded) : 0;
+          if (ratio <= 0 || ratio >= 1) return;
+          const pct = Math.max(1, Math.min(99, Math.round(ratio * 100)));
+          onProgress?.(pct);
+        });
+      };
+      Promise.resolve()
+        .then(() => factory(monitor))
+        .then((res) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(res);
+        })
+        .catch((err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        });
+    });
+  }
+
+  const FEEDBACK_FORM_URL = "https://docs.google.com/forms/d/11zUbkd9YrkcwxirejmaSBcM-cHTjfWzHST4ZCbbs-v8/viewform";
+  let hudLocaleDict = null;
+  let hudLocaleLoadedFor = "";
+
+  function loadHudLocale(rawLang) {
+    const req = String(rawLang || "");
+    if (req === hudLocaleLoadedFor && hudLocaleDict) return;
+    hudLocaleLoadedFor = req;
+    if (!req) {
+      hudLocaleDict = null;
+      return;
+    }
+    safeSendMessage({ type: "BG_GET_LOCALE", lang: req }).then((res) => {
+      if (res?.ok && res.messages && hudLocaleLoadedFor === req) {
+        hudLocaleDict = res.messages;
+      }
+    });
+  }
+
+  function hudT(key, fallback = "") {
+    const fromDict = hudLocaleDict?.[key]?.message;
+    if (fromDict) return fromDict;
+    try {
+      return chrome.i18n?.getMessage?.(key) || fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function buildHudReportUrl(errDetail = "") {
+    let version = "1.1.0";
+    try { version = chrome.runtime.getManifest?.().version || version; } catch { /* ignore */ }
+    const chromeMatch = navigator.userAgent.match(/Chrome\/([\d.]+)/);
+    const chromeVer = chromeMatch ? chromeMatch[1] : "unknown";
+    const capsStr = `tr:${typeof self.Translator !== "undefined" ? 1 : 0},nano:${typeof self.LanguageModel !== "undefined" ? 1 : 0},gpu:${navigator.gpu ? 1 : 0}`;
+    const src = settings.sourceLang === "auto" ? detectedSourceLang : settings.sourceLang;
+    const shortErr = String(errDetail || lastEngineError?.message || "").replace(/\s+/g, " ").trim().slice(0, 140);
+    const debugInfo = `v${version} | Chrome ${chromeVer} | engine=${engine?.name || settings.preferredEngine} | lang=${src}->${settings.targetLang} | caps=${capsStr} | err=${shortErr}`;
+    const params = new URLSearchParams({
+      usp: "pp_url",
+      "entry.311753473": debugInfo,
+      "entry.119033380": shortErr || "Local AI / Subtitle error",
+    });
+    if (hostName) params.set("entry.252572354", hostName);
+    return `${FEEDBACK_FORM_URL}?${params.toString()}`;
+  }
+
+  let lastHudErrorDetail = "";
+  let studyHintTimer = null;
+
+  function setHudStatus(kind, text, opts = {}) {
+    hudStatusKind = kind;
+    if (!ui.hud || !ui.hudEngine) return;
+    ui.hudEngine.textContent = text;
+    ui.hudEngine.title = opts.detail || text;
+    if (kind === "error") lastHudErrorDetail = opts.detail || text;
+    ui.hud.classList.toggle("is-loading", kind === "loading");
+    ui.hud.classList.toggle("is-error", kind === "error");
+    if (ui.hudRetry) ui.hudRetry.classList.toggle("is-hidden", kind !== "error" || opts.canRetry === false);
+    if (ui.hudSwitchQwen) {
+      const showSwitch = kind === "error" && Boolean(opts.canSwitchQwen) && settings.preferredEngine !== "qwen";
+      ui.hudSwitchQwen.classList.toggle("is-hidden", !showSwitch);
+    }
+    if (ui.hudReport) {
+      ui.hudReport.textContent = hudT("btnReport", "Report");
+      ui.hudReport.classList.toggle("is-hidden", kind !== "error" || opts.canReport === false);
+    }
+    if (kind === "loading" || kind === "error") {
+      ui.hud.classList.remove("is-idle");
+      clearTimeout(idleTimer);
+      if (kind === "error") {
+        // Auto-expand collapsed HUD so user always sees the error and Retry button
+        ui.hud.classList.remove("is-collapsed");
+        ensureHideNativeStyle(false);
+      }
+    } else if (kind === "ready") {
+      if (active) ensureHideNativeStyle(true);
+      resetHudIdle();
+    }
   }
 
   async function createEngine(srcLang, targetLang, info, tone, preferred, preferFast = false) {
@@ -737,36 +928,99 @@
     const tLang = (targetLang || "vi").split("-")[0].toLowerCase();
     const tName = LANG_NAMES[tLang] || tLang;
     const keepTerms = tone === "terms";
+    lastEngineError = null;
+
+    if (sLang && tLang && sLang === tLang && preferred !== "qwen") {
+      lastEngineError = {
+        code: "SAME_LANG",
+        message: `Source & target are both ${tLang.toUpperCase()}`,
+        canRetry: true,
+        canSwitchQwen: false,
+      };
+    }
 
     async function tryTranslator() {
-      if (typeof self.Translator === "undefined") return null;
+      if (typeof self.Translator === "undefined") {
+        if (!lastEngineError) {
+          lastEngineError = { code: "NO_CHROME_AI", message: "Enable Chrome AI flags or switch AI", canRetry: true, canSwitchQwen: true };
+        }
+        return null;
+      }
+      if (sLang === tLang) return null;
       try {
         const key = `${sLang}->${tLang}`;
-        let translator = translatorPrewarmCache.has(key) ? await translatorPrewarmCache.get(key) : null;
+        let translator = null;
+        if (translatorPrewarmCache.has(key)) {
+          translator = await createWithProgressTimeout(
+            () => translatorPrewarmCache.get(key),
+            {
+              label: "Translator",
+              onProgress: (pct) => { if (active) setHudStatus("loading", `Downloading Translator… ${pct}%`); },
+            },
+          ).catch((err) => {
+            translatorPrewarmCache.delete(key);
+            lastEngineError = classifyBuiltinAiError(err, "Translator");
+            return null;
+          });
+          if (!translator && translatorPrewarmErrors.has(key)) {
+            const preErr = translatorPrewarmErrors.get(key);
+            translatorPrewarmErrors.delete(key);
+            lastEngineError = classifyBuiltinAiError(preErr, "Translator");
+            if (lastEngineError.code === "GESTURE_REQUIRED" || lastEngineError.code === "UNSUPPORTED_PAIR") {
+              return null;
+            }
+          }
+        }
         if (!translator) {
           const avail = await self.Translator.availability({ sourceLanguage: sLang, targetLanguage: tLang });
           if (avail === "available" || avail === "downloadable" || avail === "downloading") {
-            translator = await self.Translator.create({ sourceLanguage: sLang, targetLanguage: tLang });
+            if (avail !== "available" && active) setHudStatus("loading", "Downloading Translator…");
+            translator = await createWithProgressTimeout(
+              (monitor) => self.Translator.create({ sourceLanguage: sLang, targetLanguage: tLang, monitor }),
+              {
+                label: "Translator",
+                onProgress: (pct) => { if (active) setHudStatus("loading", `Downloading Translator… ${pct}%`); },
+              },
+            );
+          } else if (!lastEngineError || lastEngineError.code === "NO_CHROME_AI") {
+            lastEngineError = {
+              code: "UNSUPPORTED_PAIR",
+              message: `Translator unavailable (${sLang}→${tLang})`,
+              canRetry: true,
+              canSwitchQwen: true,
+            };
           }
         }
         if (translator) {
+          lastEngineError = null;
           return {
             name: "Translator",
             batchSize: 5,
             async translateBatch(batch) {
               const map = new Map();
+              let lastErr = null;
               for (const c of batch) {
+                const cleanSrc = String(c.text || "").replace(/\[(?:music|applause|laughter)\]/gi, "").trim();
+                if (!cleanSrc) {
+                  if (c.text) map.set(c.id, String(c.text).trim());
+                  continue;
+                }
                 try {
+                  let out = "";
                   if (keepTerms) {
                     const { masked, tokens } = maskGlossaryTerms(c.text, settings.customGlossary);
                     const res = await translator.translate(masked);
-                    map.set(c.id, unmaskGlossaryTerms(String(res || "").trim(), tokens));
+                    out = unmaskGlossaryTerms(String(res || "").trim(), tokens).trim();
                   } else {
                     const res = await translator.translate(c.text);
-                    map.set(c.id, String(res || "").trim());
+                    out = String(res || "").trim();
                   }
-                } catch { /* skip */ }
+                  if (out) map.set(c.id, out);
+                } catch (err) {
+                  lastErr = err;
+                }
               }
+              if (map.size === 0 && lastErr) throw lastErr;
               return map;
             },
             destroy() {
@@ -777,35 +1031,51 @@
             },
           };
         }
-      } catch { /* fall through */ }
+      } catch (err) {
+        lastEngineError = classifyBuiltinAiError(err, "Translator");
+      }
       return null;
     }
 
     async function tryNano() {
-      if (typeof self.LanguageModel === "undefined") return null;
+      if (typeof self.LanguageModel === "undefined") {
+        if (!lastEngineError) {
+          lastEngineError = { code: "NO_CHROME_AI", message: "Enable Chrome AI flags or switch AI", canRetry: true, canSwitchQwen: true };
+        }
+        return null;
+      }
       const attestedLang = NANO_ATTESTED_LANGS.has(tLang) ? tLang : "en";
       const expectedOutputs = [{ type: "text", languages: [attestedLang] }];
       try {
         const avail = await self.LanguageModel.availability({ expectedOutputs });
         if (avail === "available" || avail === "downloadable" || avail === "downloading") {
+          if (avail !== "available" && active) setHudStatus("loading", "Downloading Gemini Nano…");
           const customList = Array.isArray(settings.customGlossary) && settings.customGlossary.length
             ? ` Always keep these terms untranslated: ${settings.customGlossary.slice(0, 30).join(", ")}.`
             : "";
           const styleRule = keepTerms
             ? `Keep technical, domain-specific, or well-known English terms intact when natural.${customList}`
             : "Translate into smooth, natural conversational language matching the video tone.";
-          const baseSession = await self.LanguageModel.create({
-            expectedOutputs,
-            initialPrompts: [{
-              role: "system",
-              content: [
-                `You are a subtitle translator. Translate every input line from ${LANG_NAMES[sLang] || sLang} into ${tName}.`,
-                `Video: "${info.title}".`,
-                styleRule,
-                `Output ONLY the ${tName} translation in exact format: [id] translation. Never repeat the source language.`,
-              ].join("\n"),
-            }],
-          });
+          const baseSession = await createWithProgressTimeout(
+            (monitor) => self.LanguageModel.create({
+              expectedOutputs,
+              monitor,
+              initialPrompts: [{
+                role: "system",
+                content: [
+                  `You are a subtitle translator. Translate every input line from ${LANG_NAMES[sLang] || sLang} into ${tName}.`,
+                  `Video: "${info.title}".`,
+                  styleRule,
+                  `Output ONLY the ${tName} translation in exact format: [id] translation. Never repeat the source language.`,
+                ].join("\n"),
+              }],
+            }),
+            {
+              label: "Gemini Nano",
+              onProgress: (pct) => { if (active) setHudStatus("loading", `Downloading Gemini Nano… ${pct}%`); },
+            },
+          );
+          lastEngineError = null;
           return {
             name: "Gemini Nano",
             batchSize: 5,
@@ -829,6 +1099,12 @@
                 }
                 if (map.size === 0 && lines.length === batch.length) batch.forEach((c, i) => map.set(c.id, lines[i]));
                 else if (map.size === 0 && batch.length === 1 && lines.length > 0) map.set(batch[0].id, lines.join(" "));
+                else if (map.size === 0 && batch.length > 1) {
+                  // Self-heal unnumbered multi-cue output by falling back to the first cue alone
+                  const singleOut = await sess.prompt(`[${batch[0].id}] ${batch[0].text}`);
+                  const cleaned = String(singleOut || "").replace(/^(?:\[\d+\]|\d+[.):-])\s*/, "").trim();
+                  if (cleaned) map.set(batch[0].id, cleaned);
+                }
                 return map;
               } finally {
                 if (cloned) try { sess.destroy?.(); } catch { /* ignore */ }
@@ -836,8 +1112,14 @@
             },
             destroy() { try { baseSession.destroy?.(); } catch { /* ignore */ } },
           };
+        } else if (!lastEngineError) {
+          lastEngineError = { code: "NO_CHROME_AI", message: "Enable Chrome AI flags or switch AI", canRetry: true, canSwitchQwen: true };
         }
-      } catch { /* fall through */ }
+      } catch (err) {
+        if (!lastEngineError || lastEngineError.code === "NO_CHROME_AI") {
+          lastEngineError = classifyBuiltinAiError(err, "Gemini Nano");
+        }
+      }
       return null;
     }
 
@@ -853,21 +1135,25 @@
         return fallbackEngine;
       }
 
-      // Check/warm Hunyuan-MT in background; serve instant Translator/Nano during cold load or on failure
+      // Check/warm Hunyuan-MT asynchronously (never holds MV3 port open across a 1.1 GB download)
       const warmPromise = safeSendMessage({ type: "BG_OFFSCREEN_STATUS" }).then((st) => {
         if (st?.qwenReady) {
           ready = true;
           return true;
         }
-        return safeSendMessage({ type: "BG_LOAD_QWEN" }).then((r) => {
-          ready = Boolean(r?.ok);
-          if (!ready) {
+        return safeSendMessage({ type: "BG_LOAD_QWEN", async: true }).then((r) => {
+          if (r?.qwenReady) {
+            ready = true;
+            return true;
+          }
+          if (!r?.ok) {
             loadFailed = true;
             lastError = r?.error || "Hunyuan-MT load failed";
-          } else if (active && ui.hudEngine) {
-            ui.hudEngine.textContent = liveMode ? "Hunyuan-MT 1.8B · Live" : `Hunyuan-MT 1.8B (${sLang}→${tLang})`;
+            if (active && ui.hudEngine) {
+              setHudStatus("error", `AI error: ${String(lastError).slice(0, 42)}`, { detail: lastError, canRetry: true, canSwitchQwen: false });
+            }
           }
-          return ready;
+          return false;
         });
       }).catch((e) => {
         loadFailed = true;
@@ -888,16 +1174,46 @@
               })
             : batch;
 
+          // Poll offscreen readiness if async download is still in flight
+          if (!ready && !loadFailed) {
+            await warmPromise;
+            if (!ready) {
+              const st = await safeSendMessage({ type: "BG_OFFSCREEN_STATUS" }).catch(() => null);
+              if (st?.qwenReady) {
+                ready = true;
+              } else if (st?.qwen?.lastError && !st?.qwen?.loading) {
+                loadFailed = true;
+                lastError = st.qwen.lastError;
+              }
+            }
+          }
+
           // Instant Translator/Nano bridge while Hunyuan-MT warms up or if it failed to load
           if (!ready) {
             const fb = await getFallback();
             if (fb) {
               if (loadFailed && active && ui.hudEngine) {
-                ui.hudEngine.textContent = liveMode ? `${fb.name} · Live` : `${fb.name} (${sLang}→${tLang})`;
+                setHudStatus("ready", liveMode ? `${fb.name} · Live` : `${fb.name} (${sLang}→${tLang})`);
               }
               return fb.translateBatch(batch, prevContext);
             }
-            if (!loadFailed) await warmPromise;
+            // No Chrome AI fallback available: wait cleanly while Hunyuan-MT is still downloading
+            if (!loadFailed) {
+              while (!ready && !loadFailed && active && isContextAlive()) {
+                const st = await safeSendMessage({ type: "BG_OFFSCREEN_STATUS" }).catch(() => null);
+                if (st?.qwenReady) {
+                  ready = true;
+                  break;
+                }
+                if (st?.qwen?.loading) {
+                  await new Promise((r) => setTimeout(r, 1200));
+                  continue;
+                }
+                loadFailed = true;
+                lastError = st?.qwen?.lastError || "Hunyuan-MT load failed";
+                break;
+              }
+            }
           }
 
           const map = new Map();
@@ -909,10 +1225,12 @@
             if (res?.ok && Array.isArray(res.entries)) {
               for (const [id, text] of res.entries) {
                 const toks = tokenMap.get(id);
-                map.set(id, toks?.length ? unmaskGlossaryTerms(text, toks) : text);
+                const out = toks?.length ? unmaskGlossaryTerms(text, toks) : text;
+                if (String(out || "").trim()) map.set(id, String(out).trim());
               }
-            } else if (res?.error) {
-              lastError = res.error;
+            } else {
+              ready = false;
+              lastError = res?.error || "Hunyuan-MT translation failed";
             }
           }
 
@@ -923,9 +1241,8 @@
               const fbMap = await fb.translateBatch(missing, prevContext);
               for (const [k, v] of fbMap.entries()) map.set(k, v);
             } else if (map.size === 0 && active && ui.hudEngine) {
-              ui.hudEngine.textContent = lastError
-                ? `AI error: ${String(lastError).slice(0, 42)}`
-                : "Translation unavailable";
+              const errMsg = lastError ? `AI error: ${String(lastError).slice(0, 42)}` : "Translation unavailable";
+              setHudStatus("error", errMsg, { detail: lastError || errMsg, canRetry: true, canSwitchQwen: false });
             }
           }
           return map;
@@ -939,10 +1256,17 @@
       if (fast) return fast;
     }
     if (preferred === "qwen") return tryQwenOffscreen();
+    let picked = null;
     if (preferred === "translator" || (preferred === "auto" && (preferFast || !NANO_ATTESTED_LANGS.has(tLang)))) {
-      return (await tryTranslator()) || (await tryNano());
+      picked = (await tryTranslator()) || (await tryNano());
+    } else {
+      picked = (await tryNano()) || (await tryTranslator());
     }
-    return (await tryNano()) || (await tryTranslator());
+    if (!picked && preferred === "auto" && settings.hymtDownloaded && lastEngineError?.code !== "SAME_LANG") {
+      lastEngineError = null;
+      return tryQwenOffscreen();
+    }
+    return picked;
   }
 
   function ensureHideNativeStyle(enabled) {
@@ -986,95 +1310,119 @@
 
     shadow.innerHTML = `
       <style>
-        :host { all: initial; font-family: "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+        :host { all: initial; font-family: ui-rounded, "SF Pro Rounded", "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
         * { box-sizing: border-box; }
         .fab-wrap { position: absolute; top: 14px; right: 14px; pointer-events: auto; display: none; flex-direction: column; align-items: flex-end; gap: 8px; }
         .fab-wrap.is-visible { display: flex; }
-        .fab { position: relative; width: 40px; height: 40px; padding: 0; border-radius: 10px; border: 1px solid oklch(32% 0.012 44); background: oklch(18% 0.011 42); display: grid; place-items: center; cursor: grab; touch-action: none; user-select: none; opacity: 0.72; transition: opacity 140ms ease, transform 140ms ease; }
+        .fab-row { display: flex; align-items: center; gap: 8px; }
+        .fab-coach { display: none; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 999px; background: oklch(97.5% 0.012 95); color: oklch(20% 0.014 255); border: 1.5px solid oklch(71% 0.16 92); box-shadow: 0 3px 0 0 oklch(71% 0.16 92), 0 8px 18px oklch(14% 0.014 255 / 0.32); font-size: 12px; font-weight: 700; white-space: nowrap; }
+        .fab-coach.is-visible { display: inline-flex; }
+        .fab-coach-close { width: 18px; height: 18px; padding: 0; border: 0; border-radius: 999px; background: oklch(92% 0.02 95); color: oklch(34% 0.014 255); font-size: 11px; line-height: 1; display: grid; place-items: center; cursor: pointer; }
+        .fab-coach-close:hover { background: oklch(87% 0.175 96); color: oklch(20% 0.014 255); }
+        .fab { position: relative; width: 42px; height: 42px; padding: 0; border-radius: 14px; border: 1.5px solid oklch(34% 0.02 255); background: oklch(19% 0.018 255); box-shadow: 0 3px 0 0 oklch(71% 0.16 92); display: grid; place-items: center; cursor: grab; touch-action: none; user-select: none; opacity: 0.82; transition: opacity 140ms ease, transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1); }
         .fab.is-dragging { cursor: grabbing; opacity: 1; }
         .fab:hover, .fab:focus-visible, .fab[aria-expanded="true"] { opacity: 1; transform: translateY(-1px); }
-        .fab-dot { position: absolute; top: -4px; right: -4px; width: 17px; height: 17px; border-radius: 999px; background: oklch(74% 0.125 30); color: oklch(16% 0.01 40); border: 1.5px solid oklch(18% 0.011 42); display: none; place-items: center; box-shadow: 0 2px 6px oklch(0% 0 0 / 0.35); }
+        .fab-dot { position: absolute; top: -5px; right: -5px; width: 18px; height: 18px; border-radius: 999px; background: oklch(87% 0.175 96); color: oklch(20% 0.014 255); border: 1.5px solid oklch(19% 0.018 255); display: none; place-items: center; box-shadow: 0 2px 6px oklch(0% 0 0 / 0.35); }
         .fab-dot.is-visible { display: grid; }
-        .prompt-card { width: 280px; padding: 14px; border-radius: 10px; background: oklch(98.8% 0.0045 80); color: oklch(21% 0.012 38); border: 1px solid oklch(86% 0.009 55); box-shadow: 0 14px 28px oklch(14% 0.01 40 / 0.4); display: none; flex-direction: column; gap: 10px; }
+        .prompt-card { width: 284px; padding: 14px; border-radius: 16px; background: oklch(97.5% 0.012 95); color: oklch(20% 0.014 255); border: 1.5px solid oklch(85% 0.02 95); box-shadow: 0 4px 0 0 oklch(78% 0.035 88), 0 14px 28px oklch(14% 0.014 255 / 0.36); display: none; flex-direction: column; gap: 10px; }
         .prompt-card.is-open { display: flex; }
-        .prompt-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; font-weight: 600; }
-        .prompt-close { width: 28px; height: 28px; border: 0; border-radius: 6px; background: transparent; color: oklch(45% 0.013 45); cursor: pointer; font-size: 14px; }
-        .prompt-desc { margin: 0; font-size: 12.5px; color: oklch(45% 0.013 45); line-height: 1.45; }
-        .prompt-whisper-hint { display: none; align-items: center; gap: 8px; padding: 9px 11px; border-radius: 8px; background: oklch(95% 0.032 62); border: 1px solid oklch(83% 0.075 48); color: oklch(26% 0.03 38); font-size: 12px; font-weight: 600; line-height: 1.35; }
+        .prompt-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; font-weight: 700; letter-spacing: -0.015em; }
+        .prompt-close { width: 28px; height: 28px; border: 0; border-radius: 999px; background: transparent; color: oklch(46% 0.014 255); cursor: pointer; font-size: 14px; }
+        .prompt-close:hover { background: oklch(93% 0.018 95); color: oklch(20% 0.014 255); }
+        .prompt-desc { margin: 0; font-size: 12.5px; color: oklch(42% 0.014 255); line-height: 1.45; }
+        .prompt-whisper-hint { display: none; align-items: center; gap: 8px; padding: 9px 11px; border-radius: 11px; background: oklch(94% 0.065 96); border: 1.5px solid oklch(74% 0.14 92); color: oklch(22% 0.016 255); font-size: 12px; font-weight: 600; line-height: 1.35; }
         .prompt-whisper-hint.is-visible { display: flex; }
-        .prompt-cta { min-height: 40px; padding: 0 12px; border: 0; border-radius: 8px; background: oklch(18% 0.011 42); color: oklch(96.5% 0.006 70); font-size: 13px; font-weight: 600; cursor: pointer; }
-        .prompt-cta.is-secondary { min-height: 34px; background: transparent; color: oklch(36% 0.014 44); border: 1px solid oklch(82% 0.012 52); font-size: 12px; font-weight: 500; }
-        .prompt-cta.is-secondary:hover { background: oklch(95% 0.008 72); }
+        .prompt-cta { min-height: 40px; padding: 0 12px; border: 1.5px solid oklch(71% 0.16 92); border-radius: 12px; background: oklch(87% 0.175 96); color: oklch(20% 0.014 255); box-shadow: 0 3px 0 0 oklch(71% 0.16 92); font-size: 13px; font-weight: 700; cursor: pointer; transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1); }
+        .prompt-cta:hover:not(:disabled) { transform: translateY(-1px); }
+        .prompt-cta:active:not(:disabled) { transform: translateY(2px); }
+        .prompt-cta.is-secondary { min-height: 34px; background: oklch(99% 0.006 95); color: oklch(28% 0.014 255); border: 1.5px solid oklch(85% 0.02 95); box-shadow: 0 2px 0 0 oklch(80% 0.03 88); font-size: 12px; font-weight: 600; }
+        .prompt-cta.is-secondary:hover { background: oklch(94% 0.02 95); }
         .prompt-cta:disabled { opacity: 0.55; cursor: not-allowed; }
-        .prompt-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: oklch(45% 0.013 45); }
-        .prompt-foot label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
-        .prompt-dismiss { border: 0; background: transparent; color: oklch(45% 0.013 45); font-size: 12px; cursor: pointer; padding: 2px 0; }
+        .prompt-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: oklch(44% 0.014 255); }
+        .prompt-foot label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-weight: 500; }
+        .prompt-dismiss { border: 0; background: transparent; color: oklch(46% 0.15 250); font-size: 12px; font-weight: 600; cursor: pointer; padding: 2px 0; }
         .prompt-dismiss:hover { text-decoration: underline; }
-        .hud { position: absolute; top: 14px; right: 14px; max-width: calc(100% - 28px); pointer-events: auto; display: none; flex-wrap: wrap; align-items: center; gap: 5px; padding: 4px 8px 4px 10px; border-radius: 8px; background: oklch(18% 0.011 42 / 0.94); border: 1px solid oklch(32% 0.012 44); color: oklch(96.5% 0.006 70); transition: opacity 150ms ease; }
+        .hud { position: absolute; top: 14px; right: 14px; max-width: calc(100% - 28px); pointer-events: auto; display: none; flex-wrap: wrap; align-items: center; gap: 5px; padding: 4px 8px 4px 10px; border-radius: 13px; background: oklch(19% 0.018 255 / 0.94); border: 1.5px solid oklch(33% 0.02 255); color: oklch(97% 0.01 95); box-shadow: 0 3px 0 0 oklch(12% 0.014 255 / 0.8); transition: opacity 150ms ease; }
         .hud.is-visible { display: flex; }
         .hud.is-idle { opacity: 0.16; }
+        .hud.is-loading, .hud.is-error { opacity: 1; }
+        .hud.is-error { border-color: oklch(68% 0.19 22 / 0.85); }
         .hud:hover, .hud:focus-within { opacity: 1; }
-        .hud.is-collapsed { width: 36px; height: 36px; padding: 0; gap: 0; border-radius: 10px; justify-content: center; cursor: pointer; }
+        .hud.is-collapsed { width: 38px; height: 38px; padding: 0; gap: 0; border-radius: 13px; justify-content: center; cursor: pointer; }
         .hud.is-collapsed .hud-item, .hud.is-collapsed .hud-status { display: none; }
-        .hud.is-collapsed .hud-collapse { width: 100%; height: 100%; min-height: 0; padding: 0; border: 0; border-radius: 10px; display: grid; place-items: center; position: relative; }
+        .hud.is-collapsed .hud-collapse { width: 100%; height: 100%; min-height: 0; padding: 0; border: 0; border-radius: 12px; display: grid; place-items: center; position: relative; }
         .hud.is-collapsed .hud-collapse-icon-open { display: none; }
         .hud.is-collapsed .hud-collapse-icon-closed { display: grid; place-items: center; }
         .hud:not(.is-collapsed) .hud-collapse-icon-closed { display: none; }
-        .hud-collapse-dot { position: absolute; top: 5px; right: 5px; width: 6px; height: 6px; border-radius: 999px; background: oklch(74% 0.125 30); }
-        .hud-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: oklch(78% 0.01 62); white-space: nowrap; cursor: grab; touch-action: none; user-select: none; }
+        .hud-collapse-dot { position: absolute; top: 5px; right: 5px; width: 6px; height: 6px; border-radius: 999px; background: oklch(84% 0.145 152); }
+        .hud.is-loading .hud-collapse-dot { background: oklch(87% 0.175 96); }
+        .hud.is-error .hud-collapse-dot { background: oklch(68% 0.19 22); }
+        .hud-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: oklch(84% 0.012 95); white-space: nowrap; cursor: grab; touch-action: none; user-select: none; }
         .hud.is-dragging, .hud.is-dragging .hud-status, .hud.is-dragging .hud-collapse { cursor: grabbing; opacity: 1; }
-        .hud-dot { width: 7px; height: 7px; border-radius: 999px; background: oklch(74% 0.125 30); }
-        .hud-btn { min-height: 28px; padding: 0 8px; border-radius: 6px; border: 1px solid oklch(30% 0.012 44); background: transparent; color: oklch(88% 0.006 70); font-size: 11.5px; font-weight: 500; cursor: pointer; white-space: nowrap; }
-        .hud-btn:hover { background: oklch(24% 0.012 42); color: oklch(96.5% 0.006 70); }
-        .hud-btn[aria-pressed="true"] { background: oklch(26% 0.02 38); border-color: oklch(74% 0.125 30 / 0.55); color: oklch(91% 0.095 82); }
+        .hud-dot { width: 7px; height: 7px; border-radius: 999px; background: oklch(84% 0.145 152); }
+        .hud.is-loading .hud-dot { background: oklch(87% 0.175 96); }
+        .hud.is-error .hud-dot { background: oklch(68% 0.19 22); }
+        .study-hint { display: none; margin: 0 auto 6px; padding: 4px 12px; border-radius: 999px; background: oklch(22% 0.02 255 / 0.94); border: 1px solid oklch(87% 0.175 96 / 0.55); color: oklch(94% 0.12 96); font-size: 11.5px; font-weight: 600; width: fit-content; max-width: 100%; }
+        .study-hint.is-visible { display: block; }
+        .hud-btn-retry { border-color: oklch(87% 0.175 96 / 0.7); color: oklch(93% 0.14 96); }
+        .hud-btn-retry:hover { background: oklch(28% 0.025 255); }
+        .hud-btn { min-height: 28px; padding: 0 8px; border-radius: 8px; border: 1px solid oklch(33% 0.02 255); background: transparent; color: oklch(91% 0.01 95); font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+        .hud-btn:hover { background: oklch(26% 0.02 255); color: oklch(98% 0.008 95); }
+        .hud-btn[aria-pressed="true"] { background: oklch(87% 0.175 96 / 0.2); border-color: oklch(87% 0.175 96 / 0.65); color: oklch(94% 0.13 96); }
         .hud-float-wrap { position: relative; display: inline-flex; }
-        .hud-menu { position: absolute; top: calc(100% + 6px); right: 0; min-width: 192px; padding: 4px; border-radius: 8px; background: oklch(18% 0.011 42 / 0.97); border: 1px solid oklch(32% 0.012 44); box-shadow: 0 10px 24px oklch(0% 0 0 / 0.45); display: none; flex-direction: column; gap: 2px; z-index: 10; }
+        .hud-menu { position: absolute; top: calc(100% + 6px); right: 0; min-width: 192px; padding: 4px; border-radius: 12px; background: oklch(19% 0.018 255 / 0.98); border: 1.5px solid oklch(33% 0.02 255); box-shadow: 0 10px 24px oklch(0% 0 0 / 0.45); display: none; flex-direction: column; gap: 2px; z-index: 10; }
         .hud-menu.is-open { display: flex; }
-        .hud-menu-item { width: 100%; min-height: 30px; padding: 5px 10px; border: 0; border-radius: 6px; background: transparent; color: oklch(92% 0.006 70); font-size: 12px; font-weight: 500; text-align: left; cursor: pointer; white-space: nowrap; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-        .hud-menu-item:hover { background: oklch(25% 0.012 42); color: oklch(98% 0.006 70); }
-        .hud-menu-item.is-active { color: oklch(91% 0.095 82); }
+        .hud-menu-item { width: 100%; min-height: 30px; padding: 5px 10px; border: 0; border-radius: 8px; background: transparent; color: oklch(93% 0.01 95); font-size: 12px; font-weight: 600; text-align: left; cursor: pointer; white-space: nowrap; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+        .hud-menu-item:hover { background: oklch(27% 0.02 255); color: oklch(98% 0.008 95); }
+        .hud-menu-item.is-active { color: oklch(92% 0.14 96); }
         .hud-menu-item.is-hidden { display: none; }
-        .hud-close, .hud-collapse { border-color: transparent; color: oklch(78% 0.01 62); min-width: 28px; padding: 0; display: inline-grid; place-items: center; }
+        .hud-close, .hud-collapse { border-color: transparent; color: oklch(80% 0.012 95); min-width: 28px; padding: 0; display: inline-grid; place-items: center; }
         .sub-overlay { position: absolute; left: 50%; bottom: 64px; transform: translateX(-50%); max-width: 84%; pointer-events: auto; text-align: center; cursor: grab; touch-action: none; display: none; user-select: none; }
         .sub-overlay.is-visible { display: block; }
         .sub-overlay.is-pip-open { display: none; }
         .sub-overlay.is-dragging { cursor: grabbing; }
-        .sub-box { background: oklch(13% 0.009 42 / 0.62); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); border: 1px solid oklch(100% 0 0 / 0.14); border-radius: 10px; padding: 9px 15px 10px; box-shadow: 0 4px 18px oklch(0% 0 0 / 0.25); }
-        .sub-src { color: oklch(97% 0.006 70); font-size: var(--sub-src-size, 15px); font-weight: 400; line-height: 1.45; text-shadow: 0 1px 2px oklch(0% 0 0 / 0.78); }
+        .sub-box { background: oklch(14% 0.014 255 / 0.68); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); border: 1px solid oklch(97% 0.01 95 / 0.16); border-radius: 14px; padding: 9px 16px 10px; box-shadow: 0 4px 18px oklch(0% 0 0 / 0.28); }
+        .sub-src { color: oklch(97.5% 0.008 95); font-size: var(--sub-src-size, 15px); font-weight: 500; line-height: 1.45; text-shadow: 0 1px 2px oklch(0% 0 0 / 0.78); }
         .sub-src.is-hidden { display: none; }
-        .sub-tr { margin-top: 3px; color: oklch(92% 0.095 82); font-size: var(--sub-tr-size, 18px); font-weight: 600; line-height: 1.5; padding-block: 0.06em; text-shadow: 0 1px 2px oklch(0% 0 0 / 0.8); transition: filter 140ms ease, opacity 140ms ease; }
+        .sub-tr { margin-top: 3px; color: oklch(92% 0.135 96); font-size: var(--sub-tr-size, 18px); font-weight: 700; line-height: 1.5; padding-block: 0.06em; text-shadow: 0 1px 2px oklch(0% 0 0 / 0.8); transition: filter 140ms ease, opacity 140ms ease; }
         .sub-overlay.is-study:not(.is-paused):not(.is-word-open) .sub-tr { filter: blur(6px); opacity: 0.72; }
         .sub-overlay.is-study:hover .sub-tr,
         .sub-overlay.is-study.is-paused .sub-tr,
         .sub-overlay.is-study.is-word-open .sub-tr { filter: none; opacity: 1; }
-        .se-word { cursor: pointer; border-radius: 3px; padding: 0 1px; transition: background 100ms ease, color 100ms ease; }
-        .se-word:hover, .se-word.is-selected { background: oklch(74% 0.125 30 / 0.28); color: oklch(98% 0.005 70); }
-        .word-pop { position: absolute; left: 50%; bottom: calc(100% + 8px); transform: translateX(-50%); min-width: 230px; max-width: 340px; padding: 10px 12px; border-radius: 8px; background: oklch(18% 0.011 42); border: 1px solid oklch(74% 0.125 30 / 0.6); color: oklch(96.5% 0.006 70); box-shadow: 0 10px 24px oklch(10% 0.01 40 / 0.55); text-align: left; display: none; cursor: default; }
+        .se-word { cursor: pointer; border-radius: 5px; padding: 0 2px; transition: background 100ms ease, color 100ms ease; }
+        .se-word:hover, .se-word.is-selected { background: oklch(87% 0.175 96 / 0.3); color: oklch(98% 0.01 95); }
+        .word-pop { position: absolute; left: 50%; bottom: calc(100% + 8px); transform: translateX(-50%); min-width: 230px; max-width: 340px; padding: 10px 12px; border-radius: 14px; background: oklch(19% 0.018 255); border: 1.5px solid oklch(87% 0.175 96 / 0.7); color: oklch(97% 0.01 95); box-shadow: 0 10px 24px oklch(10% 0.014 255 / 0.55); text-align: left; display: none; cursor: default; }
         .word-pop.is-open { display: block; }
         .word-pop-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-        .word-pop-term { font-size: 14px; font-weight: 600; color: oklch(96.5% 0.006 70); }
-        .word-pop-tr { margin-top: 4px; font-size: 14px; font-weight: 600; color: oklch(91% 0.095 82); line-height: 1.4; }
+        .word-pop-term { font-size: 14px; font-weight: 700; color: oklch(97% 0.01 95); }
+        .word-pop-tr { margin-top: 4px; font-size: 14px; font-weight: 700; color: oklch(92% 0.135 96); line-height: 1.4; }
         .word-pop-actions { margin-top: 8px; display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
-        .word-pop-btn { min-height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid oklch(32% 0.012 44); background: transparent; color: oklch(96.5% 0.006 70); font-size: 11.5px; font-weight: 500; white-space: nowrap; cursor: pointer; }
-        .word-pop-btn:hover { background: oklch(24% 0.012 42); }
-        .word-pop-close { border: 0; background: transparent; color: oklch(78% 0.01 62); cursor: pointer; font-size: 13px; padding: 2px 4px; }
+        .word-pop-btn { min-height: 28px; padding: 0 10px; border-radius: 8px; border: 1px solid oklch(34% 0.02 255); background: transparent; color: oklch(97% 0.01 95); font-size: 11.5px; font-weight: 600; white-space: nowrap; cursor: pointer; }
+        .word-pop-btn:hover { background: oklch(27% 0.02 255); }
+        .word-pop-close { border: 0; background: transparent; color: oklch(80% 0.012 95); cursor: pointer; font-size: 13px; padding: 2px 4px; }
         .hud-btn.is-hidden, .hud-float-wrap.is-hidden { display: none; }
       </style>
 
       <div class="fab-wrap" id="fab-wrap">
-        <button class="fab" id="fab" type="button" aria-expanded="false" title="Sub Everything (Alt+S)">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-            <rect x="4" y="7" width="11" height="3.2" rx="1.6" fill="#f5f1ea"/>
-            <rect x="4" y="13.4" width="16" height="3.6" rx="1.8" fill="#f2cf7e"/>
-          </svg>
-          <span class="fab-dot" id="fab-dot" aria-hidden="true">
-            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="9" y="2" width="6" height="11" rx="3"/>
-              <path d="M5 10v1a7 7 0 0 0 14 0v-1"/>
-              <line x1="12" y1="18" x2="12" y2="22"/>
+        <div class="fab-row">
+          <div class="fab-coach" id="fab-coach" role="status">
+            <span>Bilingual subs · Alt+S</span>
+            <button class="fab-coach-close" id="fab-coach-close" type="button" aria-label="Dismiss tip">✕</button>
+          </div>
+          <button class="fab" id="fab" type="button" aria-expanded="false" title="Sub Everything (Alt+S)">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <rect x="4" y="6.8" width="11" height="3.4" rx="1.7" fill="#f7f5ec"/>
+              <rect x="4" y="13.2" width="16" height="3.8" rx="1.9" fill="#eed65a"/>
             </svg>
-          </span>
-        </button>
+            <span class="fab-dot" id="fab-dot" aria-hidden="true">
+              <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="9" y="2" width="6" height="11" rx="3"/>
+                <path d="M5 10v1a7 7 0 0 0 14 0v-1"/>
+                <line x1="12" y1="18" x2="12" y2="22"/>
+              </svg>
+            </span>
+          </button>
+        </div>
         <div class="prompt-card" id="prompt-card" role="dialog">
           <div class="prompt-head">
             <span id="prompt-title">Enable bilingual subtitles?</span>
@@ -1102,6 +1450,9 @@
 
       <div class="hud" id="hud" role="toolbar">
         <span class="hud-status"><span class="hud-dot"></span><span id="hud-engine">Loading…</span></span>
+        <button class="hud-btn hud-item hud-btn-retry is-hidden" id="hud-retry" type="button" title="Retry loading local AI">Retry</button>
+        <button class="hud-btn hud-item hud-btn-retry is-hidden" id="hud-switch-qwen" type="button" title="Switch to built-in Hunyuan-MT 1.8B offline model (~1.1 GB)">Use Hunyuan-MT</button>
+        <button class="hud-btn hud-item is-hidden" id="hud-report" type="button" title="Report issue (pre-filled form)">Report</button>
         <button class="hud-btn hud-item" id="hud-study" type="button" aria-pressed="false" title="Study Mode: blur translation until pause, click words to look up, A/S/D keys">Study</button>
         <button class="hud-btn hud-item is-hidden" id="hud-autopause" type="button" aria-pressed="false" title="Auto-pause at the end of each subtitle line">⏸ Line</button>
         <div class="hud-float-wrap hud-item" id="hud-float-wrap">
@@ -1141,6 +1492,7 @@
             <button class="word-pop-btn" id="word-pop-save" type="button">Save word</button>
           </div>
         </div>
+        <div class="study-hint" id="study-hint" role="status"></div>
         <div class="sub-box">
           <div class="sub-src" id="sub-src"></div>
           <div class="sub-tr" id="sub-tr"></div>
@@ -1152,6 +1504,8 @@
       fabWrap: shadow.getElementById("fab-wrap"),
       fab: shadow.getElementById("fab"),
       fabDot: shadow.getElementById("fab-dot"),
+      fabCoach: shadow.getElementById("fab-coach"),
+      fabCoachClose: shadow.getElementById("fab-coach-close"),
       promptCard: shadow.getElementById("prompt-card"),
       promptTitle: shadow.getElementById("prompt-title"),
       promptDesc: shadow.getElementById("prompt-desc"),
@@ -1163,6 +1517,9 @@
       promptDismiss: shadow.getElementById("prompt-dismiss"),
       hud: shadow.getElementById("hud"),
       hudEngine: shadow.getElementById("hud-engine"),
+      hudRetry: shadow.getElementById("hud-retry"),
+      hudSwitchQwen: shadow.getElementById("hud-switch-qwen"),
+      hudReport: shadow.getElementById("hud-report"),
       hudStudy: shadow.getElementById("hud-study"),
       hudAutoPause: shadow.getElementById("hud-autopause"),
       hudFloatWrap: shadow.getElementById("hud-float-wrap"),
@@ -1176,6 +1533,7 @@
       hudCollapse: shadow.getElementById("hud-collapse"),
       hudClose: shadow.getElementById("hud-close"),
       subOverlay: shadow.getElementById("sub-overlay"),
+      studyHint: shadow.getElementById("study-hint"),
       subSrc: shadow.getElementById("sub-src"),
       subTr: shadow.getElementById("sub-tr"),
       wordPop: shadow.getElementById("word-pop"),
@@ -1287,7 +1645,17 @@
     ui.fab.addEventListener("click", (e) => {
       e.stopPropagation();
       if (suppressIconClick) return;
+      if (!settings.firstRunSeen) {
+        settings.firstRunSeen = true;
+        safeStorageSet({ firstRunSeen: true });
+      }
       promptOpen = !promptOpen;
+      renderUiState();
+    });
+    ui.fabCoachClose?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      settings.firstRunSeen = true;
+      safeStorageSet({ firstRunSeen: true });
       renderUiState();
     });
     ui.promptClose.addEventListener("click", (e) => {
@@ -1318,11 +1686,51 @@
       await startSubtitles();
     });
 
+    ui.hudRetry.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      consecutiveTranslateErrors = 0;
+      autoHealCount = 0;
+      translatorPrewarmCache.clear();
+      const guessSrc = settings.sourceLang === "auto" ? (interceptedCache?.lang || detectedSourceLang || "en") : settings.sourceLang;
+      if (settings.preferredEngine !== "qwen") prewarmTranslator(guessSrc, settings.targetLang || "vi");
+      if (cues.length > 0 || liveMode || whisperActive) {
+        await rebuildEngineAndRetranslate();
+      } else {
+        await startSubtitles();
+      }
+    });
+    ui.hudSwitchQwen.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      consecutiveTranslateErrors = 0;
+      autoHealCount = 0;
+      settings.preferredEngine = "qwen";
+      await safeStorageSet({ preferredEngine: "qwen" });
+      if (cues.length > 0 || liveMode || whisperActive) {
+        await rebuildEngineAndRetranslate();
+      } else {
+        await startSubtitles();
+      }
+    });
+    ui.hudReport?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      window.open(buildHudReportUrl(lastHudErrorDetail), "_blank", "noopener");
+    });
     ui.hudStudy.addEventListener("click", async (e) => {
       e.stopPropagation();
       settings.studyMode = !settings.studyMode;
       if (!settings.studyMode) closeWordPopup(false);
-      await safeStorageSet({ studyMode: settings.studyMode });
+      const patch = { studyMode: settings.studyMode };
+      if (settings.studyMode && !settings.studyHintSeen) {
+        settings.studyHintSeen = true;
+        patch.studyHintSeen = true;
+        if (ui.studyHint) {
+          ui.studyHint.textContent = hudT("hudStudyHint", "Tip: Click any word to look up · Press R to repeat · A/D to jump");
+          ui.studyHint.classList.add("is-visible");
+          clearTimeout(studyHintTimer);
+          studyHintTimer = setTimeout(() => ui.studyHint?.classList.remove("is-visible"), 5500);
+        }
+      }
+      await safeStorageSet(patch);
       renderUiState();
       if (currentRenderedSrc) setSourceText(currentRenderedSrc);
     });
@@ -1416,6 +1824,7 @@
     });
     ui.hudClose.addEventListener("click", (e) => {
       e.stopPropagation();
+      userPausedAutoInTab = true;
       stopSubtitles();
     });
 
@@ -1505,9 +1914,13 @@
     const finishDrag = () => {
       if (!ui.subOverlay.classList.contains("is-dragging")) return;
       ui.subOverlay.classList.remove("is-dragging");
+      const nextByDomain = { ...(settings.overlayBottomByDomain || {}) };
+      if (hostName && !settings.overlayFree) nextByDomain[hostName] = settings.overlayBottomPx;
+      settings.overlayBottomByDomain = nextByDomain;
       safeStorageSet({
         overlayLeftPct: settings.overlayLeftPct,
         overlayBottomPx: settings.overlayBottomPx,
+        overlayBottomByDomain: nextByDomain,
         overlayFree: Boolean(settings.overlayFree),
         overlayFreeLeftPct: settings.overlayFreeLeftPct,
         overlayFreeBottomPx: settings.overlayFreeBottomPx,
@@ -1520,10 +1933,13 @@
       settings.overlayFree = false;
       settings.overlayLeftPct = 50;
       settings.overlayBottomPx = 64;
+      const nextByDomain = { ...(settings.overlayBottomByDomain || {}) };
+      if (hostName) delete nextByDomain[hostName];
+      settings.overlayBottomByDomain = nextByDomain;
       mountOverlayInCurrentMode();
       ui.subOverlay.style.left = "50%";
       ui.subOverlay.style.bottom = "64px";
-      safeStorageSet({ overlayFree: false, overlayLeftPct: 50, overlayBottomPx: 64 });
+      safeStorageSet({ overlayFree: false, overlayLeftPct: 50, overlayBottomPx: 64, overlayBottomByDomain: nextByDomain });
     });
 
     ensurePositioned(player);
@@ -1613,7 +2029,9 @@
     if (!ui.hud) return;
     ui.hud.classList.remove("is-idle");
     clearTimeout(idleTimer);
-    if (active) idleTimer = setTimeout(() => ui.hud?.classList.add("is-idle"), 2400);
+    if (active && hudStatusKind !== "loading" && hudStatusKind !== "error") {
+      idleTimer = setTimeout(() => ui.hud?.classList.add("is-idle"), 2400);
+    }
   }
 
   let lastReportedNeedsWhisper = null;
@@ -1625,6 +2043,7 @@
     const needsWhisper = Boolean(video) && !active && !isHiddenDomain && !hasCC;
 
     ui.fabWrap.classList.toggle("is-visible", Boolean(video) && !active && !isHiddenDomain);
+    ui.fabCoach?.classList.toggle("is-visible", Boolean(video) && !active && !isHiddenDomain && !promptOpen && !settings.firstRunSeen);
     ui.fabDot.classList.toggle("is-visible", !hasCC);
     ui.fab.title = hasCC
       ? "Sub Everything (Alt+S)"
@@ -1707,8 +2126,9 @@
       ui.subOverlay.style.left = `${settings.overlayFreeLeftPct ?? 50}%`;
       ui.subOverlay.style.bottom = `${settings.overlayFreeBottomPx ?? 28}px`;
     } else {
+      const domainBottom = hostName ? settings.overlayBottomByDomain?.[hostName] : undefined;
       ui.subOverlay.style.left = `${settings.overlayLeftPct ?? 50}%`;
-      ui.subOverlay.style.bottom = `${settings.overlayBottomPx || 64}px`;
+      ui.subOverlay.style.bottom = `${domainBottom ?? settings.overlayBottomPx ?? 64}px`;
     }
     ui.subOverlay.classList.toggle("is-study", Boolean(settings.studyMode));
     ui.subOverlay.classList.toggle("is-paused", Boolean(video?.paused));
@@ -1915,21 +2335,28 @@
     ui.wordPopTr.textContent = "…";
     const seq = ++lookupSeq;
     try {
-      let tr = "";
-      if (engine) {
-        const map = await engine.translateBatch([{ id: 1, text: word }], []);
-        tr = String(map.get(1) || "").trim();
+      if (!engine) {
+        ui.wordPopTr.textContent = hudT("hudLookupUnavailable", "Lookup unavailable");
+        return;
       }
+      const map = await engine.translateBatch([{ id: 1, text: word }], []);
+      const tr = String(map.get(1) || "").trim();
       if (seq !== lookupSeq || !ui.wordPop.classList.contains("is-open")) return;
-      lookupWordTr = tr || word;
+      if (!tr) {
+        ui.wordPopTr.textContent = hudT("hudLookupUnavailable", "Lookup unavailable");
+        return;
+      }
+      lookupWordTr = tr;
       wordCache.set(cacheKey, lookupWordTr);
       ui.wordPopTr.textContent = lookupWordTr;
     } catch {
-      if (seq === lookupSeq && ui.wordPop) ui.wordPopTr.textContent = "Lookup unavailable";
+      if (seq === lookupSeq && ui.wordPop) ui.wordPopTr.textContent = hudT("hudLookupUnavailable", "Lookup unavailable");
     }
   }
 
   function stopLiveObserver() {
+    clearTimeout(liveNoCaptionTimer);
+    liveNoCaptionTimer = null;
     if (captionObserver) {
       captionObserver.disconnect();
       captionObserver = null;
@@ -1946,10 +2373,10 @@
 
   function onTrackCueChange() {
     if (!active || !activeTextTrack) return;
-    const added = extractCuesFromTrack(activeTextTrack, cues, cueSeenKeys);
+    const added = extractCuesFromTrack(activeTextTrack, cues, cueSeenKeys, detectedSourceLang);
     if (added > 0 && liveMode) {
       stopLiveObserver();
-      if (ui.hudEngine) ui.hudEngine.textContent = `${engine?.name || "AI"} (${detectedSourceLang}→${settings.targetLang})`;
+      if (engine) setHudStatus("ready", readyHudLabel());
     }
     if (!liveMode) {
       renderCurrentCue();
@@ -2171,6 +2598,11 @@
         const map = await engine.translateBatch([{ id: seq, text }], prevCtx);
         const tr = map.get(seq) || "";
         if (tr) {
+          consecutiveTranslateErrors = 0;
+          autoHealCount = 0;
+          if ((hudStatusKind === "error" || hudStatusKind === "loading") && active) {
+            setHudStatus("ready", `${engine.name} · Live`);
+          }
           liveCache.set(text, tr);
           liveHistory.push(text);
           if (liveHistory.length > 10) liveHistory.shift();
@@ -2180,12 +2612,54 @@
             ui.subTr.textContent = tr;
             syncPipSubtitle(text, tr);
           }
+        } else {
+          consecutiveTranslateErrors += 1;
+          if (consecutiveTranslateErrors === 2 && autoHealCount < 1) {
+            const healed = await trySelfHealEngine();
+            if (healed && !pending) pending = text;
+          } else if (consecutiveTranslateErrors >= 3 && active && hudStatusKind !== "error") {
+            setHudStatus("error", "Live translation stalled · Click Retry", {
+              canRetry: true,
+              canSwitchQwen: settings.preferredEngine !== "qwen",
+            });
+          }
+        }
+      } catch (err) {
+        consecutiveTranslateErrors += 1;
+        if (consecutiveTranslateErrors === 2 && autoHealCount < 1) {
+          const healed = await trySelfHealEngine();
+          if (healed && !pending) pending = text;
+        } else if (consecutiveTranslateErrors >= 3 && active) {
+          const msg = String(err?.message || "Translation failed").slice(0, 44);
+          setHudStatus("error", `AI error: ${msg}`, {
+            detail: err?.message,
+            canRetry: true,
+            canSwitchQwen: settings.preferredEngine !== "qwen",
+          });
         }
       } finally {
         inFlight = false;
-        if (active && pending) setTimeout(flush, 25);
+        if (active && pending && consecutiveTranslateErrors < 3) setTimeout(flush, 25);
       }
     };
+    let sawAnyCaption = false;
+    const armNoCaptionWatchdog = () => {
+      clearTimeout(liveNoCaptionTimer);
+      liveNoCaptionTimer = setTimeout(() => {
+        if (!active || !liveMode || sawAnyCaption || whisperActive) return;
+        if (video && video.paused) {
+          armNoCaptionWatchdog();
+          return;
+        }
+        setHudStatus("error", hudT("hudNoCaptions", "No captions found · Turn on CC or click icon for Whisper"), {
+          detail: hudT("hudNoCaptionsDetail", "Turn on CC in the player, use Pick sub, or click the Sub Everything toolbar icon for Whisper AI."),
+          canRetry: true,
+          canSwitchQwen: false,
+        });
+        safeSendMessage({ type: "BG_TAB_CAPTION_STATE", needsWhisper: true });
+      }, 6000);
+    };
+
     const handleDom = () => {
       if (!active || !liveMode) return;
       const text = readLiveDomCaptionText();
@@ -2193,6 +2667,11 @@
         ui.subOverlay.classList.remove("is-visible");
         lastLiveText = "";
         return;
+      }
+      sawAnyCaption = true;
+      clearTimeout(liveNoCaptionTimer);
+      if ((hudStatusKind === "error" || hudStatusKind === "loading") && engine) {
+        setHudStatus("ready", readyHudLabel());
       }
       if (text === lastLiveText) return;
       if (lastLiveText && settings.studyMode && settings.autoPause && video && !video.paused) {
@@ -2218,6 +2697,7 @@
     captionObserver = new MutationObserver(handleDom);
     captionObserver.observe(root, { childList: true, subtree: true, characterData: true });
     handleDom();
+    if (!sawAnyCaption) armNoCaptionWatchdog();
   }
 
   function renderCurrentCue() {
@@ -2270,58 +2750,159 @@
       if (!batch.length) return;
       const prevCtx = cues.slice(Math.max(0, startIdx - 2), startIdx);
       const map = await engine.translateBatch(batch, prevCtx);
+      let filled = 0;
       for (const c of batch) {
-        if (map.has(c.id)) c.translated = map.get(c.id);
+        if (map.has(c.id)) {
+          c.translated = map.get(c.id);
+          filled += 1;
+        }
+      }
+      if (filled > 0) {
+        consecutiveTranslateErrors = 0;
+        autoHealCount = 0;
+        if (hudStatusKind === "error" || hudStatusKind === "loading") {
+          const src = settings.sourceLang === "auto" ? detectedSourceLang : settings.sourceLang;
+          setHudStatus("ready", `${engine.name} (${src}→${settings.targetLang})`);
+        }
+      } else {
+        consecutiveTranslateErrors += 1;
       }
       renderCurrentCue();
-    } catch {
-      // Ignore transient errors (e.g. "Extension context invalidated" after reload/update)
+    } catch (err) {
+      consecutiveTranslateErrors += 1;
+      if (consecutiveTranslateErrors >= 3 && active) {
+        const msg = String(err?.message || "Translation failed").slice(0, 44);
+        setHudStatus("error", `AI error: ${msg}`, { detail: err?.message, canRetry: true, canSwitchQwen: settings.preferredEngine !== "qwen" });
+      }
     } finally {
       translating = false;
       if (active && !liveMode && isContextAlive()) {
+        if (consecutiveTranslateErrors === 2 && autoHealCount < 1) {
+          trySelfHealEngine().then((healed) => {
+            if (healed && active && !liveMode) setTimeout(pumpLookAhead, 50);
+          });
+          return;
+        }
+        if (consecutiveTranslateErrors >= 3) {
+          if (hudStatusKind !== "error") {
+            setHudStatus("error", hudT("hudStalled", "Translation stalled · Click Retry"), { canRetry: true, canSwitchQwen: settings.preferredEngine !== "qwen" });
+          }
+          return;
+        }
         const more = cues.some((c) => c.end >= video.currentTime - 0.5 && c.start <= video.currentTime + 60 && !c.translated);
-        if (more) setTimeout(pumpLookAhead, 15);
+        if (more) {
+          const delay = consecutiveTranslateErrors === 0 ? 15 : consecutiveTranslateErrors === 1 ? 250 : 1200;
+          setTimeout(pumpLookAhead, delay);
+        }
       }
     }
   }
 
+  function readyHudLabel() {
+    if (whisperActive) return "Whisper · Live";
+    const src = settings.sourceLang === "auto" ? detectedSourceLang : settings.sourceLang;
+    return liveMode ? `${engine.name} · Live` : `${engine.name} (${src}→${settings.targetLang})`;
+  }
+
+  async function trySelfHealEngine() {
+    if (!active || autoHealCount >= 1) return false;
+    if (autoHealInFlight) return autoHealInFlight;
+    const seq = sessionSeq;
+    autoHealCount += 1;
+    autoHealInFlight = (async () => {
+      translatorPrewarmCache.clear();
+      translatorPrewarmErrors.clear();
+      engine?.destroy();
+      engine = null;
+      const src = settings.sourceLang === "auto" ? detectedSourceLang : settings.sourceLang;
+      setHudStatus("loading", hudT("hudReconnectingAi", "Reconnecting local AI…"));
+      const next = await createEngine(src, settings.targetLang, meta, settings.tone, settings.preferredEngine, liveMode || whisperActive);
+      if (!active || seq !== sessionSeq) {
+        next?.destroy?.();
+        return false;
+      }
+      engine = next;
+      if (engine) {
+        consecutiveTranslateErrors = 0;
+        setHudStatus("ready", readyHudLabel());
+        return true;
+      }
+      const err = lastEngineError || { message: "Local AI unavailable", canRetry: true, canSwitchQwen: true };
+      setHudStatus("error", err.message, err);
+      return false;
+    })().finally(() => { autoHealInFlight = null; });
+    return autoHealInFlight;
+  }
+
   function onTimeUpdate() {
     if (!active) return;
-    if (activeTextTrack) extractCuesFromTrack(activeTextTrack, cues, cueSeenKeys);
+    if (activeTextTrack) extractCuesFromTrack(activeTextTrack, cues, cueSeenKeys, detectedSourceLang);
     renderCurrentCue();
     pumpLookAhead();
   }
 
   async function rebuildEngineAndRetranslate() {
     if (!active) return;
+    const seq = ++sessionSeq;
+    consecutiveTranslateErrors = 0;
+    autoHealCount = 0;
+    whisperEngineFailed = false;
     for (const c of cues) c.translated = "";
     liveCache.clear();
     lastLiveText = "";
     engine?.destroy();
+    engine = null;
     const src = settings.sourceLang === "auto" ? detectedSourceLang : settings.sourceLang;
-    engine = await createEngine(src, settings.targetLang, meta, settings.tone, settings.preferredEngine);
+    setHudStatus("loading", hudT("hudLoadingAi", "Loading local AI…"));
+    const next = await createEngine(src, settings.targetLang, meta, settings.tone, settings.preferredEngine, liveMode || whisperActive);
+    if (!active || seq !== sessionSeq) {
+      next?.destroy?.();
+      return;
+    }
+    engine = next;
     renderUiState();
     if (engine) {
-      ui.hudEngine.textContent = liveMode ? `${engine.name} · Live` : `${engine.name} (${src}→${settings.targetLang})`;
-      if (!liveMode) { renderCurrentCue(); pumpLookAhead(); }
+      setHudStatus("ready", readyHudLabel());
+      if (!liveMode && !whisperActive) { renderCurrentCue(); pumpLookAhead(); }
     } else {
-      ui.hudEngine.textContent = "Local AI unavailable";
+      const err = lastEngineError || { message: "Local AI unavailable", canRetry: true, canSwitchQwen: true };
+      setHudStatus("error", err.message, err);
     }
   }
 
-  async function startSubtitles() {
+  async function startSubtitles(opts = {}) {
+    if (!isContextAlive()) {
+      if (!opts.auto && ui.hud) {
+        ui.hud.classList.add("is-visible");
+        setHudStatus("error", hudT("hudExtUpdated", "Extension updated — reload this tab"), { canRetry: false, canSwitchQwen: false, canReport: false });
+      }
+      return;
+    }
+    const seq = ++sessionSeq;
+    userPausedAutoInTab = false;
+    if (whisperActive) {
+      whisperActive = false;
+      safeSendMessage({ type: "BG_STOP_WHISPER" });
+    }
     if (!video || !video.isConnected) attachToVideo();
     if (!video) return;
+    consecutiveTranslateErrors = 0;
+    autoHealCount = 0;
+    whisperEngineFailed = false;
     // Pre-warm Chrome Translator synchronously while the click user gesture is still active
     // so "downloadable" language packs (e.g. en->vi on Udemy) can initialize without NotAllowedError.
     const guessSrc = settings.sourceLang === "auto" ? (interceptedCache?.lang || detectedSourceLang || "en") : settings.sourceLang;
-    prewarmTranslator(guessSrc, settings.targetLang || "vi");
+    if (settings.preferredEngine !== "qwen") prewarmTranslator(guessSrc, settings.targetLang || "vi");
     active = true;
     promptOpen = false;
-    chrome.storage.local.get({ usageCount: 0 }).then((d) => {
+    if (!settings.firstRunSeen) {
+      settings.firstRunSeen = true;
+      safeStorageSet({ firstRunSeen: true });
+    }
+    safeStorageGet({ usageCount: 0 }).then((d) => {
       const next = (Number(d?.usageCount) || 0) + 1;
-      if (next <= 20) chrome.storage.local.set({ usageCount: next }).catch(() => {});
-    }).catch(() => {});
+      if (next <= 20) safeStorageSet({ usageCount: next });
+    });
     stopLiveObserver();
     detachTrackListener();
     liveCache.clear();
@@ -2333,10 +2914,8 @@
     lastLiveText = "";
     cues = [];
     cueSeenKeys = new Set();
-    ensureHideNativeStyle(true);
     renderUiState();
-    resetHudIdle();
-    ui.hudEngine.textContent = "Fetching captions…";
+    setHudStatus("loading", hudT("hudFetching", "Fetching captions…"));
 
     const curKey = getMediaKey(video);
     let data;
@@ -2357,7 +2936,7 @@
       data = siteKind === "youtube"
         ? await fetchYouTubeCaptions(getYouTubeVideoId())
         : await fetchHtml5Captions(video);
-      if (!active) return;
+      if (!active || seq !== sessionSeq) return;
       if (data.cues.length === 0 && interceptedCache?.mediaKey === curKey && interceptedCache.cues.length > 0) {
         data.cues = interceptedCache.cues.map((c) => ({ ...c, translated: "" }));
         data.lang = interceptedCache.lang || data.lang;
@@ -2374,28 +2953,48 @@
     }
 
     const src = settings.sourceLang === "auto" ? detectedSourceLang : settings.sourceLang;
-    ui.hudEngine.textContent = "Loading local AI…";
+    const tgt = (settings.targetLang || "vi").split("-")[0].toLowerCase();
+    const srcBase = (src || "").split("-")[0].toLowerCase();
+    const skippedLangs = Array.isArray(settings.skipLanguages) ? settings.skipLanguages : [];
+    // When auto-starting on a video already in the user's main language or skipLanguages, exit silently
+    if (opts.auto && srcBase && (srcBase === tgt || skippedLangs.includes(srcBase))) {
+      stopSubtitles();
+      return;
+    }
+    setHudStatus("loading", hudT("hudLoadingAi", "Loading local AI…"));
     engine?.destroy();
+    engine = null;
     const useFastLive = cues.length === 0;
-    engine = await createEngine(src, settings.targetLang, meta, settings.tone, settings.preferredEngine, useFastLive);
-    if (!active) return;
+    const nextEngine = await createEngine(src, settings.targetLang, meta, settings.tone, settings.preferredEngine, useFastLive);
+    if (!active || seq !== sessionSeq) {
+      nextEngine?.destroy?.();
+      return;
+    }
+    engine = nextEngine;
     if (!engine) {
-      ui.hudEngine.textContent = "Enable Chrome AI flags";
+      if (opts.auto && lastEngineError?.code === "SAME_LANG") {
+        stopSubtitles();
+        return;
+      }
+      const err = lastEngineError || { message: "Enable Chrome AI flags", canRetry: true, canSwitchQwen: true };
+      setHudStatus("error", err.message, err);
       return;
     }
 
     if (cues.length > 0) {
-      ui.hudEngine.textContent = `${engine.name} (${src}→${settings.targetLang})`;
+      setHudStatus("ready", `${engine.name} (${src}→${settings.targetLang})`);
       renderCurrentCue();
       pumpLookAhead();
     } else {
-      ui.hudEngine.textContent = `${engine.name} · Live`;
+      setHudStatus("ready", `${engine.name} · Live`);
       startLiveDomObserver();
     }
   }
 
   function stopSubtitles() {
+    sessionSeq += 1;
     active = false;
+    whisperEngineFailed = false;
     if (whisperActive) {
       whisperActive = false;
       safeSendMessage({ type: "BG_STOP_WHISPER" });
@@ -2408,16 +3007,40 @@
     closeWordPopup(false);
     closeDocumentPip();
     lastAutoPausedCueId = null;
+    consecutiveTranslateErrors = 0;
+    autoHealCount = 0;
+    setHudStatus("idle", "Off");
     if (ui.subOverlay) ui.subOverlay.classList.remove("is-visible");
     renderUiState();
   }
 
   async function handleWhisperTranscript(text) {
-    if (!active || !whisperActive || !text) return;
-    if (!engine) {
-      const src = settings.sourceLang === "auto" ? "en" : settings.sourceLang;
-      engine = await createEngine(src, settings.targetLang, meta, settings.tone, settings.preferredEngine, true);
+    if (!active || !whisperActive || !text || !ui.subOverlay) return;
+    if (!engine && !whisperEngineFailed) {
+      if (!whisperEngineInit) {
+        const seq = sessionSeq;
+        const src = settings.sourceLang === "auto" ? "en" : settings.sourceLang;
+        whisperEngineInit = createEngine(src, settings.targetLang, meta, settings.tone, settings.preferredEngine, true)
+          .then((next) => {
+            if (!active || !whisperActive || seq !== sessionSeq) {
+              next?.destroy?.();
+              return null;
+            }
+            engine = next;
+            if (!engine) {
+              whisperEngineFailed = true;
+              const err = lastEngineError || { message: "Local AI unavailable", canRetry: true, canSwitchQwen: true };
+              setHudStatus("error", err.message, err);
+            } else if (hudStatusKind === "loading") {
+              setHudStatus("ready", "Whisper · Live");
+            }
+            return engine;
+          })
+          .finally(() => { whisperEngineInit = null; });
+      }
+      await whisperEngineInit;
     }
+    if (!active || !whisperActive) return;
     if (currentRenderedSrc && text !== currentRenderedSrc && settings.studyMode && settings.autoPause && video && !video.paused) {
       video.pause();
       syncPlayState();
@@ -2442,8 +3065,41 @@
     // Keep previous subtitle visible while translating; swap atomically when ready (no "…" flash)
     const seq = ++liveTranslateSeq;
     const prevCtx = liveHistory.slice(-2).map((t) => ({ text: t }));
-    const map = await engine.translateBatch([{ id: seq, text }], prevCtx);
-    const tr = map.get(seq) || text;
+    let tr = text;
+    try {
+      const map = await engine.translateBatch([{ id: seq, text }], prevCtx);
+      const translated = map.get(seq) || "";
+      if (translated) {
+        tr = translated;
+        consecutiveTranslateErrors = 0;
+        autoHealCount = 0;
+        if ((hudStatusKind === "error" || hudStatusKind === "loading") && active) {
+          setHudStatus("ready", "Whisper · Live");
+        }
+      } else {
+        consecutiveTranslateErrors += 1;
+        if (consecutiveTranslateErrors === 2 && autoHealCount < 1) {
+          await trySelfHealEngine();
+        } else if (consecutiveTranslateErrors >= 3 && active && hudStatusKind !== "error") {
+          setHudStatus("error", "Whisper translate failed · Click Retry", {
+            canRetry: true,
+            canSwitchQwen: settings.preferredEngine !== "qwen",
+          });
+        }
+      }
+    } catch (err) {
+      consecutiveTranslateErrors += 1;
+      if (consecutiveTranslateErrors === 2 && autoHealCount < 1) {
+        await trySelfHealEngine();
+      } else if (consecutiveTranslateErrors >= 3 && active) {
+        const msg = String(err?.message || "Translation failed").slice(0, 44);
+        setHudStatus("error", `AI error: ${msg}`, {
+          detail: err?.message,
+          canRetry: true,
+          canSwitchQwen: settings.preferredEngine !== "qwen",
+        });
+      }
+    }
     if (tr !== text) {
       liveCache.set(text, tr);
       liveHistory.push(text);
@@ -2558,9 +3214,17 @@
     renderUiState();
   });
 
+  function shouldAutoStartOnSite() {
+    if (userPausedAutoInTab || settings.hiddenDomains?.[hostName]) return false;
+    return Boolean(settings.autoStartAll || settings.autoDomains?.[hostName]);
+  }
+
   // Watch for dynamically mounted videos, pre-roll ad -> main video handoffs, & SPA lecture transitions
   const watcherTimer = setInterval(() => {
     if (!isContextAlive()) {
+      if (active && ui.hud) {
+        setHudStatus("error", hudT("hudExtUpdated", "Extension updated — reload this tab"), { canRetry: false, canSwitchQwen: false, canReport: false });
+      }
       clearInterval(watcherTimer);
       return;
     }
@@ -2571,8 +3235,8 @@
     if (!video || !video.isConnected || videoCollapsed || switchedToPlaying) {
       const prevVideo = video;
       if (attachToVideo()) {
-        if (active && video !== prevVideo) startSubtitles();
-        else if (!active && settings.autoDomains?.[hostName] && hasDetectableCaptions(video)) startSubtitles();
+        if (active && !whisperActive && video !== prevVideo) startSubtitles();
+        else if (!active && shouldAutoStartOnSite() && hasDetectableCaptions(video)) startSubtitles({ auto: true });
       }
       return;
     }
@@ -2584,7 +3248,8 @@
     if (nextKey && nextKey !== activeMediaKey) {
       activeMediaKey = nextKey;
       ensureShadowHostConnected();
-      if (active) startSubtitles();
+      if (active && !whisperActive) startSubtitles();
+      else if (!active && shouldAutoStartOnSite() && hasDetectableCaptions(video)) startSubtitles({ auto: true });
       else renderUiState();
     }
   }, 1400);
@@ -2623,38 +3288,72 @@
     if (msg?.type === "SUB_WHISPER_STARTED") {
       attachToVideo();
       if (!(video && video.isConnected) && (!isTopFrame || document.querySelector("iframe"))) return false;
+      sessionSeq += 1;
       active = true;
       whisperActive = true;
+      whisperEngineFailed = false;
       promptOpen = false;
-      ensureHideNativeStyle(true);
+      stopLiveObserver();
+      detachTrackListener();
       renderUiState();
-      resetHudIdle();
-      if (ui.hudEngine) ui.hudEngine.textContent = "Whisper · Live";
+      setHudStatus("ready", "Whisper · Live");
       sendResponse({ ok: true });
       return true;
+    }
+    if (msg?.type === "SUB_WHISPER_ENDED") {
+      if (whisperActive) {
+        whisperActive = false;
+        setHudStatus("error", msg.reason || hudT("hudWhisperStopped", "Whisper stopped · Restart from extension icon"), {
+          detail: msg.reason,
+          canRetry: false,
+          canSwitchQwen: false,
+        });
+      }
+      return false;
     }
     if (msg?.type === "SUB_WHISPER_LINE" && msg.text) {
       handleWhisperTranscript(msg.text);
       return false;
     }
     if (msg?.type === "AI_PROGRESS" && ui.hudEngine && active) {
-      if (whisperActive && msg.model !== "whisper") return false;
+      const isQwenActive = settings.preferredEngine === "qwen" || engine?.name === "Hunyuan-MT 1.8B";
+      if (whisperActive && msg.engine !== "whisper") return false;
+      if (!whisperActive && msg.engine === "whisper") return false;
+      if (msg.engine === "qwen" && !isQwenActive) return false;
       if (msg.pct >= 100) {
         if (whisperActive) {
-          ui.hudEngine.textContent = "Whisper · Live";
+          setHudStatus("ready", "Whisper · Live");
         } else if (engine) {
-          const src = settings.sourceLang === "auto" ? detectedSourceLang : settings.sourceLang;
-          ui.hudEngine.textContent = cues.length > 0 ? `${engine.name} (${src}→${settings.targetLang})` : `${engine.name} · Live`;
+          consecutiveTranslateErrors = 0;
+          setHudStatus("ready", readyHudLabel());
+          if (!liveMode) {
+            renderCurrentCue();
+            pumpLookAhead();
+          }
         }
       } else {
-        ui.hudEngine.textContent = `${msg.status || "Loading…"} ${msg.pct}%`;
+        setHudStatus("loading", `${msg.status || "Loading…"} ${msg.pct}%`);
       }
+      return false;
+    }
+    if (msg?.type === "AI_ERROR" && ui.hudEngine && active) {
+      const isQwenActive = settings.preferredEngine === "qwen" || engine?.name === "Hunyuan-MT 1.8B";
+      if (whisperActive && msg.engine !== "whisper") return false;
+      if (!whisperActive && msg.engine === "whisper") return false;
+      if (msg.engine === "qwen" && !isQwenActive) return false;
+      const errText = String(msg.error || "Local AI failed").slice(0, 46);
+      setHudStatus("error", `AI error: ${errText}`, {
+        detail: msg.error,
+        canRetry: true,
+        canSwitchQwen: msg.engine !== "qwen" && settings.preferredEngine !== "qwen",
+      });
       return false;
     }
     if (msg?.type === "SUB_TOGGLE") {
       attachToVideo();
       if (!(video && video.isConnected) && (!isTopFrame || document.querySelector("iframe"))) return false;
       if (active) {
+        userPausedAutoInTab = true;
         stopSubtitles();
         sendResponse({ active: false });
       } else {
@@ -2682,6 +3381,7 @@
       const prevLang = `${settings.sourceLang}|${settings.targetLang}|${settings.tone}|${settings.preferredEngine}|${(settings.customGlossary || []).join(",")}`;
       const prevStudy = Boolean(settings.studyMode);
       settings = { ...settings, ...msg.settings };
+      loadHudLocale(settings.uiLang);
       const nextLang = `${settings.sourceLang}|${settings.targetLang}|${settings.tone}|${settings.preferredEngine}|${(settings.customGlossary || []).join(",")}`;
       if (prevStudy && !settings.studyMode) closeWordPopup(false);
       renderUiState();
@@ -2694,20 +3394,41 @@
   });
 
   // Bootstrap settings & auto-attach if a video is present
-  chrome.storage.local.get(Object.keys(settings)).then((stored) => {
+  safeStorageGet(Object.keys(settings)).then((stored) => {
     settings = { ...settings, ...stored };
+    loadHudLocale(settings.uiLang);
     if (!settings.targetLang) {
-      const uiLang = (chrome.i18n?.getUILanguage?.() || navigator.language || "en").split("-")[0].toLowerCase();
+      let uiLang = "en";
+      try { uiLang = (chrome.i18n?.getUILanguage?.() || navigator.language || "en").split("-")[0].toLowerCase(); } catch { /* ignore */ }
       settings.targetLang = LANG_NAMES[uiLang] ? uiLang : "en";
     }
     if (attachToVideo()) {
       // Pre-warm cached Hunyuan-MT into GPU silently on video pages so subtitles start with 0ms wait
       if (settings.preferredEngine === "qwen" && settings.hymtDownloaded) {
-        safeSendMessage({ type: "BG_LOAD_QWEN" });
+        safeSendMessage({ type: "BG_LOAD_QWEN", async: true });
       }
-      if (settings.autoDomains?.[hostName] && hasDetectableCaptions(video)) {
-        startSubtitles();
+      if (shouldAutoStartOnSite() && hasDetectableCaptions(video)) {
+        startSubtitles({ auto: true });
       }
     }
   }).catch(() => {});
+
+  // React live if user enables Auto-start or changes UI language while a video tab is already open
+  chrome.storage?.onChanged?.addListener?.((changes, area) => {
+    if (area !== "local" || !isContextAlive()) return;
+    if (changes.uiLang) {
+      settings.uiLang = changes.uiLang.newValue || "";
+      loadHudLocale(settings.uiLang);
+    }
+    if (changes.targetLang?.newValue) settings.targetLang = changes.targetLang.newValue;
+    if (Array.isArray(changes.skipLanguages?.newValue)) settings.skipLanguages = changes.skipLanguages.newValue;
+    if (changes.preferredEngine?.newValue) settings.preferredEngine = changes.preferredEngine.newValue;
+    if (typeof changes.hymtDownloaded?.newValue === "boolean") settings.hymtDownloaded = changes.hymtDownloaded.newValue;
+    if (typeof changes.autoStartAll?.newValue === "boolean") {
+      settings.autoStartAll = changes.autoStartAll.newValue;
+      if (settings.autoStartAll && !active && video?.isConnected && shouldAutoStartOnSite() && hasDetectableCaptions(video)) {
+        startSubtitles({ auto: true });
+      }
+    }
+  });
 })();

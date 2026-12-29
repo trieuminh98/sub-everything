@@ -16,8 +16,8 @@
         <div class="brand-lockup">
           <div class="brand-mark" aria-hidden="true">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-              <rect x="4" y="7" width="11" height="3.2" rx="1.6" fill="#f5f1ea" />
-              <rect x="4" y="13.4" width="16" height="3.6" rx="1.8" fill="#f2cf7e" />
+              <rect x="4" y="6.8" width="11" height="3.4" rx="1.7" fill="#f7f5ec" />
+              <rect x="4" y="13.2" width="16" height="3.8" rx="1.9" fill="#eed65a" />
             </svg>
           </div>
           <div>
@@ -25,7 +25,10 @@
             <div class="brand-site" id="brand-site">Checking active tab…</div>
           </div>
         </div>
-        <span class="state-tag is-off" id="popup-status">○ Off</span>
+        <div class="top-right">
+          <span class="state-tag is-off" id="popup-status">○ Off</span>
+          <button class="guide-pill" id="btn-guide" type="button" title="Quick Start Guide & Local AI Check" aria-label="Open Quick Start Guide">?</button>
+        </div>
       </header>
 
       <button class="btn-primary" id="btn-toggle" type="button" aria-pressed="false" disabled>
@@ -33,12 +36,10 @@
         <span class="kbd-hint" id="btn-toggle-kbd">Alt+S</span>
       </button>
 
-      <label class="auto-domain-row" id="auto-domain-row">
-        <span><span data-i18n="autoDomainLabel">Always enable on</span> <strong id="domain-name">this site</strong></span>
-        <input type="checkbox" id="chk-auto" />
-      </label>
-
-      <hr class="rule" />
+      <div class="auto-all-bar" id="auto-all-bar" style="display:none">
+        <span data-i18n="autoAllOn">Auto-start is on for all videos</span>
+        <button class="link-btn" id="btn-auto-all-off" type="button" data-i18n="autoAllOff">Turn off</button>
+      </div>
 
       <div class="control-group">
         <div class="control-label">
@@ -68,7 +69,7 @@
             <option value="ar">Arabic</option>
             <option value="tr">Turkish</option>
           </select>
-          <span class="lang-sep" aria-hidden="true">to</span>
+          <span class="lang-sep" aria-hidden="true">→</span>
           <select class="select-input" id="select-target" aria-label="Target language">
             <option value="vi">Tiếng Việt</option>
             <option value="en">English</option>
@@ -94,40 +95,6 @@
         </div>
       </div>
 
-      <div class="control-group">
-        <div class="control-label">
-          <span data-i18n="labelTone">Translation style</span>
-        </div>
-        <div class="groove" role="group" aria-label="Translation style">
-          <button class="groove-btn" type="button" data-tone="natural" aria-pressed="true" data-i18n="toneNatural">Natural</button>
-          <button class="groove-btn" type="button" data-tone="terms" aria-pressed="false" data-i18n="toneTerms">Keep Terms</button>
-        </div>
-      </div>
-
-      <div class="split-controls">
-        <div class="control-group">
-          <div class="control-label"><span data-i18n="labelDisplay">Display</span></div>
-          <div class="groove" role="group" aria-label="Display mode">
-            <button class="groove-btn" type="button" data-display="dual" aria-pressed="true" data-i18n="displayDual">Bilingual</button>
-            <button class="groove-btn" type="button" data-display="target" aria-pressed="false" data-i18n="displayTarget">Target only</button>
-          </div>
-        </div>
-
-        <div class="control-group">
-          <div class="control-label"><span data-i18n="labelSize">Size</span></div>
-          <div class="groove" role="group" aria-label="Subtitle size">
-            <button class="groove-btn" type="button" data-size="sm" aria-pressed="false">S</button>
-            <button class="groove-btn" type="button" data-size="md" aria-pressed="true">M</button>
-            <button class="groove-btn" type="button" data-size="lg" aria-pressed="false">L</button>
-          </div>
-        </div>
-      </div>
-
-      <label class="auto-domain-row" id="study-mode-row">
-        <span><strong data-i18n="studyModeLabel">Study mode</strong> <span style="opacity:0.72" data-i18n="studyModeHint">(blur · lookup · A/S/D)</span></span>
-        <input type="checkbox" id="chk-study" />
-      </label>
-
       <section class="engine-band" aria-label="AI Engine">
         <div class="control-label">
           <label for="engine-select" data-i18n="labelEngine">AI Engine</label>
@@ -138,9 +105,7 @@
           <option value="nano">Gemini Nano (Smart · Recommended)</option>
           <option value="qwen">Hunyuan-MT 1.8B (Optional · ~1.1 GB)</option>
         </select>
-        <p class="engine-desc" id="engine-desc">
-          Runs 100% locally in your browser with zero API keys.
-        </p>
+        <p class="engine-desc" id="engine-desc" style="display: none"></p>
         <div class="engine-actions" id="engine-actions" style="display: none">
           <button class="btn-secondary" id="engine-action" type="button">Download Hunyuan-MT (~1.1 GB)</button>
           <button class="link-btn" id="engine-cancel" type="button">Keep current</button>
@@ -148,7 +113,62 @@
         <div class="progress-track" id="engine-progress">
           <div class="progress-fill" id="engine-progress-fill"></div>
         </div>
+        <div class="engine-error" id="engine-error" role="alert" style="display: none">
+          <span class="engine-error-text" id="engine-error-text"></span>
+          <div class="engine-error-actions">
+            <button class="link-btn" id="engine-retry" type="button">Retry</button>
+            <button class="link-btn" id="engine-report" type="button" data-i18n="btnReport">Report</button>
+            <button class="prompt-close" id="engine-error-dismiss" type="button" aria-label="Dismiss error">×</button>
+          </div>
+        </div>
       </section>
+
+      <details class="more-drawer" id="more-options">
+        <summary class="more-summary">
+          <span data-i18n="customizeLabel">Customize</span>
+          <span class="more-meta" id="more-summary-text">Natural, Bilingual, M</span>
+        </summary>
+        <div class="more-body">
+          <label class="auto-domain-row" id="auto-domain-row">
+            <span><span data-i18n="autoDomainLabel">Always enable on</span> <strong id="domain-name">this site</strong></span>
+            <input type="checkbox" id="chk-auto" />
+          </label>
+
+          <div class="control-group">
+            <div class="control-label">
+              <span data-i18n="labelTone">Translation style</span>
+            </div>
+            <div class="groove" role="group" aria-label="Translation style">
+              <button class="groove-btn" type="button" data-tone="natural" aria-pressed="true" data-i18n="toneNatural">Natural</button>
+              <button class="groove-btn" type="button" data-tone="terms" aria-pressed="false" data-i18n="toneTerms">Keep Terms</button>
+            </div>
+          </div>
+
+          <div class="split-controls">
+            <div class="control-group">
+              <div class="control-label"><span data-i18n="labelDisplay">Display</span></div>
+              <div class="groove" role="group" aria-label="Display mode">
+                <button class="groove-btn" type="button" data-display="dual" aria-pressed="true" data-i18n="displayDual">Bilingual</button>
+                <button class="groove-btn" type="button" data-display="target" aria-pressed="false" data-i18n="displayTarget">Target only</button>
+              </div>
+            </div>
+
+            <div class="control-group">
+              <div class="control-label"><span data-i18n="labelSize">Size</span></div>
+              <div class="groove" role="group" aria-label="Subtitle size">
+                <button class="groove-btn" type="button" data-size="sm" aria-pressed="false">S</button>
+                <button class="groove-btn" type="button" data-size="md" aria-pressed="true">M</button>
+                <button class="groove-btn" type="button" data-size="lg" aria-pressed="false">L</button>
+              </div>
+            </div>
+          </div>
+
+          <label class="auto-domain-row" id="study-mode-row">
+            <span><strong data-i18n="studyModeLabel">Study mode</strong> <span style="opacity:0.72" data-i18n="studyModeHint">(blur, lookup, A/S/D)</span></span>
+            <input type="checkbox" id="chk-study" />
+          </label>
+        </div>
+      </details>
 
       <div class="notes-row" id="notes-row" style="display: none">
         <span id="saved-count">0 saved lines</span>

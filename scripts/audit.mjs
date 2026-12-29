@@ -85,11 +85,17 @@ check(
 for (const sz of [16, 32, 48, 128]) {
   check(fs.existsSync(path.join(DIST, "icons", `icon-${sz}.png`)), `Icon icons/icon-${sz}.png present`);
 }
-const enLoc = JSON.parse(fs.readFileSync(path.join(DIST, "_locales/en/messages.json"), "utf8"));
-const viLoc = JSON.parse(fs.readFileSync(path.join(DIST, "_locales/vi/messages.json"), "utf8"));
-const missingVi = Object.keys(enLoc).filter((k) => !viLoc[k]);
-const missingEn = Object.keys(viLoc).filter((k) => !enLoc[k]);
-check(missingVi.length === 0 && missingEn.length === 0, "i18n locale parity (en <-> vi)");
+const localesDir = path.join(DIST, "_locales");
+const localeCodes = fs.readdirSync(localesDir).filter((d) => fs.existsSync(path.join(localesDir, d, "messages.json"))).sort();
+const enLoc = JSON.parse(fs.readFileSync(path.join(localesDir, "en/messages.json"), "utf8"));
+const enKeys = Object.keys(enLoc);
+for (const code of localeCodes) {
+  if (code === "en") continue;
+  const loc = JSON.parse(fs.readFileSync(path.join(localesDir, code, "messages.json"), "utf8"));
+  const missing = enKeys.filter((k) => !loc[k]);
+  const extra = Object.keys(loc).filter((k) => !enLoc[k]);
+  check(missing.length === 0 && extra.length === 0, `i18n locale parity (en <-> ${code})${missing.length ? ` missing: ${missing.slice(0, 3).join(",")}` : ""}`);
+}
 
 // Remote code & secret scan on first-party source files in dist/
 const firstPartyFiles = walkFiles(DIST).filter(
